@@ -17,8 +17,8 @@ Get the latest files from the [Releases Page](https://github.com/kumawat007/Puls
 | :--- | :--- | :--- |
 | **`PulseBridge-Windows-Setup.exe`** | Windows 10/11 PC (recommended installer, auto-adds Firewall rule) | [Download .EXE](https://github.com/kumawat007/PulseBridge-Audio/releases/latest/download/PulseBridge-Windows-Setup.exe) |
 | **`PulseBridge-Android.apk`** | Android 8.1+ Phone (ARM64 + ARMv7 release app) | [Download .APK](https://github.com/kumawat007/PulseBridge-Audio/releases/latest/download/PulseBridge-Android.apk) |
-| **`PulseBridge-v1.0.0-Windows-Android.zip`** | Both `.exe` + `.apk` + guide in one `.zip` | [Download .ZIP](https://github.com/kumawat007/PulseBridge-Audio/releases/latest/download/PulseBridge-v1.0.0-Windows-Android.zip) |
-| **`PulseBridge-v1.0.0-Windows-Android.7z`** | Smallest download (`.exe` + `.apk` + guide in `.7z`) | [Download .7Z](https://github.com/kumawat007/PulseBridge-Audio/releases/latest/download/PulseBridge-v1.0.0-Windows-Android.7z) |
+| **`PulseBridge-Windows-Android.zip`** | Both `.exe` + `.apk` + guide in one `.zip` | [Download .ZIP](https://github.com/kumawat007/PulseBridge-Audio/releases/latest/download/PulseBridge-Windows-Android.zip) |
+| **`PulseBridge-Windows-Android.7z`** | Smallest download (`.exe` + `.apk` + guide in `.7z`) | [Download .7Z](https://github.com/kumawat007/PulseBridge-Audio/releases/latest/download/PulseBridge-Windows-Android.7z) |
 | **`PulseBridge-Windows-Portable.zip`** | Windows no-install portable version | [Download Portable](https://github.com/kumawat007/PulseBridge-Audio/releases/latest/download/PulseBridge-Windows-Portable.zip) |
 | **`SHA256SUMS.txt`** | Verify file integrity | [View Checksums](https://github.com/kumawat007/PulseBridge-Audio/releases/latest/download/SHA256SUMS.txt) |
 

@@ -1,9 +1,13 @@
-name: Build PulseBridge Windows EXE and Android APK
+name: Build & Release PulseBridge (EXE, APK, ZIP, 7Z)
 
 on:
   workflow_dispatch:
   push:
     branches: [ main, server ]
+    tags: [ 'v*' ]
+
+permissions:
+  contents: write
 
 jobs:
   web-checks:
@@ -13,6 +17,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
       - run: npm install --legacy-peer-deps
       - run: npm run lint
       - run: npm test
@@ -20,22 +25,34 @@ jobs:
 
   build-windows-exe:
     runs-on: windows-latest
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install Tauri CLI and build Windows NSIS installer (.exe)
+      - name: Build Windows NSIS installer (.exe) and portable files
         working-directory: native/pulsebridge-windows
         run: |
-          npm install
-          npx tauri icon src-tauri/icon-source.png
+          npm ci
           npx tauri build --bundles nsis
+      - name: Stage Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win/portable | Out-Null
+          $setupExe = Get-ChildItem "native/pulsebridge-windows/src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
+          Copy-Item $setupExe.FullName "dist-win/PulseBridge-Windows-Setup.exe" -Force
+          Copy-Item "native/pulsebridge-windows/src-tauri/target/release/pulsebridge-desktop.exe" "dist-win/portable/" -Force
+          if (Test-Path "native/pulsebridge-windows/src-tauri/target/release/WebView2Loader.dll") {
+            Copy-Item "native/pulsebridge-windows/src-tauri/target/release/WebView2Loader.dll" "dist-win/portable/" -Force
+          }
+          Copy-Item "docs/SETUP-GUIDE.txt" "dist-win/portable/SETUP-GUIDE.txt" -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: PulseBridge-Windows-EXE
-          path: native/pulsebridge-windows/src-tauri/target/release/bundle/nsis/*.exe
+          name: windows-artifacts
+          path: dist-win/**
 
   build-android-apk:
     runs-on: ubuntu-latest
@@ -47,14 +64,92 @@ jobs:
           java-version: 17
       - uses: android-actions/setup-android@v3
       - name: Install Android NDK and CMake
-        run: sdkmanager "ndk;27.1.12297006" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          (yes || true) | sdkmanager --licenses > /dev/null
+          sdkmanager "ndk;27.1.12297006" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.11.1
-      - name: Build Android Release APK
+      - name: Build Signed Release Android APK
         working-directory: native/pulsebridge-android
-        run: gradle assembleRelease
+        run: gradle assembleRelease --no-daemon --console=plain
+      - name: Verify APK signature & stage
+        run: |
+          mkdir -p dist-android
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose native/pulsebridge-android/app/build/outputs/apk/release/app-release.apk
+          cp native/pulsebridge-android/app/build/outputs/apk/release/app-release.apk dist-android/PulseBridge-Android.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: PulseBridge-Android-APK
-          path: native/pulsebridge-android/app/build/outputs/apk/release/*.apk
+          name: android-artifacts
+          path: dist-android/PulseBridge-Android.apk
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ web-checks, build-windows-exe, build-android-apk ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-artifacts
+          path: release-work/win
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-artifacts
+          path: release-work/android
+      - name: Install 7-Zip and package ZIP, 7Z, Portable ZIP, and SHA256SUMS
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full zip
+          mkdir -p out
+          cp release-work/win/PulseBridge-Windows-Setup.exe out/PulseBridge-Windows-Setup.exe
+          cp release-work/android/PulseBridge-Android.apk out/PulseBridge-Android.apk
+          cp docs/SETUP-GUIDE.txt out/SETUP-GUIDE.txt
+          (cd release-work/win/portable && zip -9 -q "$GITHUB_WORKSPACE/out/PulseBridge-Windows-Portable.zip" *)
+          (cd out && zip -9 -q PulseBridge-Windows-Android.zip PulseBridge-Windows-Setup.exe PulseBridge-Android.apk SETUP-GUIDE.txt)
+          (cd out && 7z a -t7z -m0=lzma2 -mx=9 PulseBridge-Windows-Android.7z PulseBridge-Windows-Setup.exe PulseBridge-Android.apk SETUP-GUIDE.txt > /dev/null)
+          (cd out && sha256sum PulseBridge-Android.apk PulseBridge-Windows-Android.7z PulseBridge-Windows-Android.zip PulseBridge-Windows-Portable.zip PulseBridge-Windows-Setup.exe SETUP-GUIDE.txt > SHA256SUMS.txt)
+          ls -lh out
+          cat out/SHA256SUMS.txt
+      - name: Publish Latest GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: PulseBridge Audio ${{ github.ref_name }}
+          make_latest: "true"
+          draft: false
+          prerelease: false
+          generate_release_notes: false
+          body: |
+            ## PulseBridge Audio ${{ github.ref_name }} — Windows (.exe) & Android (.apk)
+
+            Stream Windows PC audio to your Android phone's **Bluetooth TWS earbuds** or **3.5mm wired headphones** over Wi-Fi in crisp **48 kHz HD+ stereo** — no browser or web app needed.
+
+            ### Downloads
+            - **`PulseBridge-Windows-Setup.exe`** — Windows 10/11 64-bit installer (auto Firewall rule)
+            - **`PulseBridge-Android.apk`** — Android 8.1+ signed Release APK (`arm64-v8a` + `armeabi-v7a`)
+            - **`PulseBridge-Windows-Android.zip`** — All-in-one `.exe` + `.apk` + `SETUP-GUIDE.txt`
+            - **`PulseBridge-Windows-Android.7z`** — Smallest download (LZMA2 `.7z`)
+            - **`PulseBridge-Windows-Portable.zip`** — Windows no-install portable version
+            - **`SETUP-GUIDE.txt`** — Simple setup guide
+            - **`SHA256SUMS.txt`** — Verify file integrity (SHA-256)
+
+            ### Highlights
+            - Auto-recovery when Bluetooth TWS disconnects/reconnects or goes in the case briefly
+            - TWS touch Pause/Play controls without killing the background stream
+            - Independent PC Volume (0–200%), Windows Bridge Volume, and Phone Apps Volume (Shizuku)
+            - Infinix / XOS background survival (`MediaSession`, Unrestricted Battery card, `START_STICKY` restore)
+            - Soft-limiter & tight Wi-Fi lip-sync backlog trim
+
+            ### Security & Verification
+            100% local Wi-Fi only — no cloud, no accounts, no tracking. Verify downloads against `SHA256SUMS.txt`.
+          files: |
+            out/PulseBridge-Windows-Setup.exe
+            out/PulseBridge-Android.apk
+            out/PulseBridge-Windows-Android.zip
+            out/PulseBridge-Windows-Android.7z
+            out/PulseBridge-Windows-Portable.zip
+            out/SETUP-GUIDE.txt
+            out/SHA256SUMS.txt

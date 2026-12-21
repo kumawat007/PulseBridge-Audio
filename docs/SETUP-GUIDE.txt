@@ -1,0 +1,69 @@
+PulseBridge HD+ — Final Standalone Production Release (.exe + .apk, No Webapp)
+======================================================================================
+
+Files in this release:
+  1. PulseBridge-Windows-Setup.exe  (Windows 10/11 64-bit Installer)
+  2. PulseBridge-Android.apk        (Android 8.1+ Signed Release APK, ARM64 + ARMv7)
+  3. PulseBridge-Windows-Portable.zip (Windows no-install portable version)
+  4. PulseBridge-Windows-Android.zip  (All-in-one .exe + .apk + guide)
+  5. PulseBridge-Windows-Android.7z   (Smallest LZMA2 archive: .exe + .apk + guide)
+  6. SETUP-GUIDE.txt                  (This guide)
+  7. SHA256SUMS.txt                   (SHA-256 checksums for every file)
+
+--------------------------------------------------------------------------------------
+1. Windows PC Setup (Zero Monitor Speaker Leakage)
+--------------------------------------------------------------------------------------
+1) Run "PulseBridge-Windows-Setup.exe" (adds Windows Firewall rules automatically).
+2) Open "PulseBridge HD+". Your settings auto-save between launches:
+   - Audio Mode: "PC -> Headphones" (keeps Bluetooth TWS in stereo HD A2DP, not mono SCO)
+   - Audio Quality: "HD+ Studio (Opus 510 kbps - 10ms - Best for TWS/BT)"
+   - Check "Silence PC Monitor Speakers"
+     (uses VB-Audio Virtual Cable while streaming, restores BenQ/Realtek speakers on Stop)
+   - Optional: Check "Auto-Start Audio on App Launch" for hands-free startup.
+3) Click "Start Audio" (Phone IP is auto-detected from your phone's Wi-Fi hello packets).
+
+--------------------------------------------------------------------------------------
+2. Android Phone Setup (Bluetooth TWS & 3.5mm AUX)
+--------------------------------------------------------------------------------------
+1) Install "PulseBridge-Android.apk" on your phone.
+2) Connect your Bluetooth TWS earbuds (or 3.5mm AUX headphones).
+3) Open PulseBridge HD+ -> Tap "Fix Background Run (Allow Unrestricted Battery)" -> Allow.
+   (On Infinix XOS: also enable Phone Master -> Toolbox -> Auto-start -> PulseBridge.)
+4) Verify Settings:
+   - Mode: "PC Audio (HD+)" (keeps mic off so TWS stays Stereo HD A2DP)
+   - PC Output Destination: "Auto" (or "BT / TWS" / "3.5mm AUX" / "Dual AUX+BT")
+   - Playback Engine: "HD+ AudioTrack (Shizuku/TWS)"
+   - Jitter Buffer: "30ms HD+" (or "50ms BT Stable" on congested Wi-Fi)
+   - Lock Output -> Headphones / TWS: ON
+   - Auto-Pause Phone Media: OFF
+5) Tap the auto-discovered PC IP (or type it once; saved across launches) -> "Connect & Start".
+
+TWS Earbud Features Included:
+- Auto-Recovery: If TWS disconnects/reconnects or goes in the case briefly, audio rebuilds
+  automatically without needing to tap Stop & Start.
+- Touch Pause/Play: TWS touch pause mutes cleanly and TWS play resumes instantly without
+  killing the background stream; Stop stops completely.
+- Tight Lip-Sync & Soft Limiter: Auto-trims Wi-Fi burst lag spikes for smooth video sync and
+  soft-limits high-gain audio (up to 200%) without harsh digital clipping.
+
+--------------------------------------------------------------------------------------
+3. Separate Sounds (YouTube on Phone Speaker + PC in Bluetooth TWS)
+--------------------------------------------------------------------------------------
+1) Start Shizuku on your phone & turn OFF any 3rd-party SeparateAppSound app.
+2) With Bluetooth TWS connected, turn ON "Isolate YouTube/Phone -> Speaker (Shizuku)"
+   and grant Shizuku permission when prompted.
+3) On Infinix / MediaTek phones, turn ON "Infinix / MTK Force Speaker (BT Only)" if YouTube
+   still plays in TWS, then tap "Apply & Check" -> "Beep Test".
+4) Note for 3.5mm AUX: MediaTek wired jacks share 1 hardware primary HAL path with the
+   phone speaker, so OS cannot play YouTube only on Speaker + PC only on AUX together.
+   On AUX, use "Phone Apps Vol -> Mute Apps (0%)" via Shizuku to silence YouTube/Reels
+   while keeping PC audio at full volume.
+
+--------------------------------------------------------------------------------------
+4. PC & Phone Independent Volume Mixer
+--------------------------------------------------------------------------------------
+- PC Audio Volume (0%-200% + Mute PC): Adjusts PC loudness in your headphones alone.
+- Phone Apps Vol (0%-100% + Mute Apps via Shizuku): Adjusts/mutes YouTube, Reels, Chrome
+  without lowering your PC audio.
+- Windows PC Bridge Vol (Remote, 0%-150%): Adjusts Windows PC TX audio level over Wi-Fi.
+- Vol Buttons Control: Switch physical phone volume keys between "PC Audio" and "Phone Media".
