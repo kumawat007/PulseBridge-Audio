@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PulseBridge HD+</title>
+  <style>
+    * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #f6f8fb; color: #0f172a; padding: 18px; display: flex; flex-direction: column; min-height: 100vh; }
+    h1 { margin: 0 0 2px; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; }
+    p { margin: 0 0 12px; color: #475569; font-size: 12.5px; }
+    .card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 14px; margin-bottom: 12px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04); }
+    .seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; background: #f1f5f9; padding: 4px; border-radius: 11px; }
+    .seg button { border: 0; background: transparent; color: #475569; border-radius: 8px; padding: 7px 6px; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+    .seg button.active { background: #ffffff; color: #0f172a; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); }
+    .mute-btn { border: 1px solid #e2e8f0; background: #f8fafc; color: #334155; border-radius: 10px; padding: 7px 12px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    .primary { width: 100%; border: 0; border-radius: 13px; padding: 13px; font-size: 15px; font-weight: 700; cursor: pointer; background: #059669; color: #ffffff; margin-top: auto; }
+    .primary.stop { background: #dc2626; color: #ffffff; }
+    .bar-bg { height: 9px; background: #e2e8f0; border-radius: 999px; overflow: hidden; margin-top: 7px; }
+    .bar-fill { height: 100%; width: 0%; background: #059669; transition: width 80ms linear; }
+    .row { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; gap: 10px; }
+    input[type="range"] { flex: 1; accent-color: #0284c7; }
+    input[type="text"], select { width: 100%; padding: 8px 10px; border-radius: 9px; border: 1px solid #cbd5e1; background: #ffffff; color: #0f172a; margin-top: 4px; font-size: 12.5px; }
+    label { display: block; font-size: 11.5px; color: #475569; font-weight: 600; }
+    .ip-pill { margin-top: 10px; display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #0369a1; background: #f0f9ff; border: 1px solid #bae6fd; border-radius: 9px; padding: 7px 10px; font-weight: 600; }
+    .err-box { margin-top: 8px; font-size: 12px; color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; border-radius: 9px; padding: 7px 10px; display: none; }
+    .stats { display: flex; justify-content: space-between; font-size: 11px; color: #64748b; margin-top: 7px; }
+    .src-row { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
+    .src-row select { margin-top: 0; flex: 1; }
+    .icon-btn { border: 1px solid #cbd5e1; background: #f8fafc; color: #334155; border-radius: 9px; padding: 7px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    .check-row { margin-top: 10px; display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border-radius: 9px; background: #f8fafc; border: 1px solid #e2e8f0; cursor: pointer; }
+    .check-row input { margin-top: 2px; accent-color: #059669; }
+    .check-title { font-size: 12px; font-weight: 600; color: #0f172a; }
+    .check-sub { font-size: 11px; color: #475569; margin-top: 1px; }
+    .route-pill { margin-top: 8px; font-size: 11.5px; color: #065f46; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 9px; padding: 7px 10px; display: none; }
+  </style>
+</head>
+<body>
+  <h1>PulseBridge HD+</h1>
+  <p id="status">PC Audio → Phone Headphones / TWS / Bluetooth</p>
+
+  <div class="card">
+    <label style="margin-bottom:6px;">Audio Mode</label>
+    <div class="seg" role="group" aria-label="Audio mode">
+      <button id="mode-speaker" class="active" onclick="setMode('speaker')">PC → Headphones</button>
+      <button id="mode-both" onclick="setMode('both')">Two-Way</button>
+      <button id="mode-mic" onclick="setMode('mic')">Phone Mic</button>
+    </div>
+
+    <div class="ip-pill">
+      <span id="pc-ip-pill">PC Wi-Fi IP: Finding...</span>
+      <button class="icon-btn" style="padding:3px 8px; font-size:11px;" onclick="copyPcIp()">Copy</button>
+    </div>
+
+    <div style="margin-top:10px;">
+      <label for="quality">Audio Quality Profile</label>
+      <select id="quality" onchange="savePrefs()">
+        <option value="studio" selected>HD+ Studio (Opus 510 kbps · 10ms · Best for TWS/BT)</option>
+        <option value="low_latency">Ultra-Low Latency (Opus 384 kbps · 5ms · Wired/Gaming)</option>
+        <option value="stable">Balanced Wi-Fi (Opus 256 kbps · 20ms · Anti-Drop)</option>
+      </select>
+    </div>
+
+    <div style="margin-top:10px;">
+      <label for="playback-dev">PC Audio Source (sent to phone)</label>
+      <div class="src-row">
+        <select id="playback-dev"></select>
+        <button class="icon-btn" title="Refresh devices" onclick="loadDevices()">↻</button>
+      </div>
+    </div>
+
+    <label class="check-row" for="silence-pc">
+      <input id="silence-pc" type="checkbox" checked onchange="savePrefs()" />
+      <div>
+        <div class="check-title">Silence PC Monitor Speakers</div>
+        <div id="silence-sub" class="check-sub">Uses VB-Audio Virtual Cable while streaming, restores speakers on Stop</div>
+      </div>
+    </label>
+    <label class="check-row" for="auto-start">
+      <input id="auto-start" type="checkbox" onchange="savePrefs()" />
+      <div>
+        <div class="check-title">Auto-Start Audio on App Launch</div>
+        <div class="check-sub">Automatically begins streaming when Windows PulseBridge opens</div>
+      </div>
+    </label>
+    <div id="route-pill" class="route-pill"></div>
+
+    <div style="margin-top:10px;">
+      <label for="phone-ip">Phone IP (optional — auto-detected when phone connects)</label>
+      <input id="phone-ip" type="text" placeholder="Auto-detect, or type phone IP (e.g. 10.x.x.x)" oninput="savePrefs()" />
+    </div>
+    <div id="err-box" class="err-box"></div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex; justify-content:space-between; font-size:12px; color:#64748b;">
+      <span>Audio Activity</span>
+      <span id="peer-state">Idle</span>
+    </div>
+    <div class="bar-bg"><div id="level" class="bar-fill"></div></div>
+    <div class="stats">
+      <span id="tx-stats">Sent to phone: 0 pkts</span>
+      <span id="rx-stats">Mic received: 0 pkts</span>
+    </div>
+    <div class="row">
+      <span style="font-size:12px; color:#334155; font-weight:500; min-width:96px;">Bridge Gain (<span id="vol-pct">100%</span>)</span>
+      <input id="vol" type="range" min="0" max="200" value="100" oninput="onBridgeVol(this.value)" />
+      <button id="mute-btn" class="mute-btn" onclick="toggleMute()">Mute</button>
+    </div>
+    <div class="row">
+      <span style="font-size:12px; color:#334155; font-weight:500; min-width:96px;">Win Master (<span id="win-vol-pct">--</span>)</span>
+      <input id="win-vol" type="range" min="0" max="100" value="100" oninput="onWinMasterVol(this.value)" />
+    </div>
+  </div>
+
+  <button id="go-btn" class="primary" onclick="toggleStart()">Start Audio</button>
+
+  <script>
+    const invoke = window.__TAURI__?.core?.invoke || (() => Promise.resolve({}));
+    let mode = 'speaker';
+    let active = false, muted = false, currentPcIp = '';
+
+    function savePrefs() {
+      try {
+        localStorage.setItem('pb_mode', mode);
+        localStorage.setItem('pb_quality', document.getElementById('quality').value || 'studio');
+        localStorage.setItem('pb_silence_pc', document.getElementById('silence-pc').checked ? '1' : '0');
+        localStorage.setItem('pb_auto_start', document.getElementById('auto-start').checked ? '1' : '0');
+        localStorage.setItem('pb_phone_ip', document.getElementById('phone-ip').value || '');
+        localStorage.setItem('pb_bridge_vol', document.getElementById('vol').value || '100');
+      } catch {}
+    }
+
+    function restorePrefs() {
+      try {
+        const savedMode = localStorage.getItem('pb_mode');
+        if (savedMode === 'speaker' || savedMode === 'both' || savedMode === 'mic') {
+          setMode(savedMode);
+        }
+        const savedQuality = localStorage.getItem('pb_quality');
+        if (savedQuality) document.getElementById('quality').value = savedQuality;
+        const savedSilence = localStorage.getItem('pb_silence_pc');
+        if (savedSilence !== null) document.getElementById('silence-pc').checked = savedSilence === '1';
+        const savedAuto = localStorage.getItem('pb_auto_start');
+        if (savedAuto !== null) document.getElementById('auto-start').checked = savedAuto === '1';
+        const savedIp = localStorage.getItem('pb_phone_ip');
+        if (savedIp) document.getElementById('phone-ip').value = savedIp;
+        const savedVol = localStorage.getItem('pb_bridge_vol');
+        if (savedVol !== null && !Number.isNaN(Number(savedVol))) {
+          document.getElementById('vol').value = savedVol;
+          onBridgeVol(savedVol);
+        }
+      } catch {}
+    }
+
+    function setMode(next) {
+      if (active) return;
+      mode = next;
+      for (const m of ['speaker', 'both', 'mic']) {
+        document.getElementById(`mode-${m}`).classList.toggle('active', m === next);
+      }
+      const labels = {
+        speaker: 'PC Audio → Phone Headphones / TWS / Bluetooth (HD+)',
+        both: 'Two-Way: PC Audio + Phone Mic simultaneously',
+        mic: 'Phone Mic → PC Virtual Microphone'
+      };
+      document.getElementById('status').textContent = labels[next];
+      savePrefs();
+    }
+
+    function copyPcIp() {
+      if (currentPcIp && navigator.clipboard) {
+        navigator.clipboard.writeText(currentPcIp).catch(() => {});
+      }
+    }
+
+    async function loadDevices() {
+      try {
+        const devs = await invoke('get_playback_devices');
+        const sel = document.getElementById('playback-dev');
+        sel.innerHTML = '';
+        if (Array.isArray(devs) && devs.length > 0) {
+          for (const d of devs) {
+            const opt = document.createElement('option');
+            opt.value = d.name;
+            opt.textContent = d.is_default ? `${d.name} (Default)` : d.name;
+            if (d.is_default) opt.selected = true;
+            sel.appendChild(opt);
+          }
+        } else {
+          const opt = document.createElement('option');
+          opt.value = '';
+          opt.textContent = 'Windows Default Playback';
+          sel.appendChild(opt);
+        }
+      } catch {}
+    }
+
+    async function toggleStart() {
+      const btn = document.getElementById('go-btn');
+      const statusEl = document.getElementById('status');
+      const errBox = document.getElementById('err-box');
+      errBox.style.display = 'none';
+      errBox.textContent = '';
+
+      if (!active) {
+        try {
+          const phoneIp = document.getElementById('phone-ip').value.trim() || null;
+          const playbackDevice = document.getElementById('playback-dev').value || null;
+          const quality = document.getElementById('quality').value || 'studio';
+          const silencePcSpeakers = document.getElementById('silence-pc').checked;
+          await invoke('start_bridge', { mode, phoneIp, playbackDevice, quality, silencePcSpeakers });
+          active = true;
+          btn.textContent = 'Stop Audio';
+          btn.classList.add('stop');
+          statusEl.textContent = phoneIp
+            ? `Streaming HD+ audio to ${phoneIp}`
+            : 'Listening · Tap Connect & Start on your phone';
+        } catch (err) {
+          const msg = typeof err === 'string' ? err : (err?.message || 'Unable to start audio');
+          errBox.textContent = msg;
+          errBox.style.display = 'block';
+          statusEl.textContent = 'Start failed';
+        }
+      } else {
+        await invoke('stop_bridge');
+        active = false;
+        btn.textContent = 'Start Audio';
+        btn.classList.remove('stop');
+        setMode(mode);
+      }
+    }
+
+    function onBridgeVol(val) {
+      document.getElementById('vol-pct').textContent = `${val}%`;
+      invoke('set_volume', { volume: Number(val) });
+      savePrefs();
+    }
+
+    function onWinMasterVol(val) {
+      document.getElementById('win-vol-pct').textContent = `${val}%`;
+      invoke('set_windows_master_volume', { volume: Number(val) });
+    }
+
+    function toggleMute() {
+      muted = !muted;
+      invoke('set_muted', { muted });
+      document.getElementById('mute-btn').textContent = muted ? 'Unmute' : 'Mute';
+    }
+
+    restorePrefs();
+    loadDevices().then(() => {
+      if (document.getElementById('auto-start').checked && !active) {
+        toggleStart();
+      }
+    });
+
+    setInterval(async () => {
+      try {
+        const s = await invoke('get_status');
+        if (!s) return;
+        if (s.local_ip) {
+          currentPcIp = s.local_ip;
+          document.getElementById('pc-ip-pill').textContent = `PC Wi-Fi IP: ${s.local_ip}`;
+        }
+        document.getElementById('level').style.width = Math.min(100, s.level || 0) + '%';
+        document.getElementById('tx-stats').textContent = `Sent to phone: ${s.tx_packets || 0} pkts`;
+        document.getElementById('rx-stats').textContent = `Mic received: ${s.rx_packets || 0} pkts`;
+
+        if (s.detected_phone_ip) {
+          const phoneInput = document.getElementById('phone-ip');
+          if (!phoneInput.value.trim()) {
+            phoneInput.placeholder = `Auto-detected: ${s.detected_phone_ip}`;
+          }
+          document.getElementById('peer-state').textContent = `Phone: ${s.detected_phone_ip}`;
+          if (active) {
+            document.getElementById('status').textContent = `Connected · Streaming with ${s.detected_phone_ip}`;
+          }
+        } else {
+          document.getElementById('peer-state').textContent = active ? 'Waiting for phone...' : 'Idle';
+        }
+
+        if (typeof s.virtual_cable_available === 'boolean') {
+          const sub = document.getElementById('silence-sub');
+          if (s.virtual_cable_available) {
+            sub.textContent = 'Uses VB-Audio Virtual Cable while streaming, restores BenQ/Realtek speakers on Stop';
+          } else {
+            sub.textContent = 'VB-Audio Virtual Cable not found — install VB-Cable to mute PC monitor speakers';
+          }
+        }
+
+        const routePill = document.getElementById('route-pill');
+        if (s.route_note) {
+          routePill.textContent = s.route_note;
+          routePill.style.display = 'block';
+        } else {
+          routePill.style.display = 'none';
+        }
+
+        if (s.last_error) {
+          const errBox = document.getElementById('err-box');
+          errBox.textContent = s.last_error;
+          errBox.style.display = 'block';
+        }
+
+        if (typeof s.volume_pct === 'number') {
+          const volEl = document.getElementById('vol');
+          if (document.activeElement !== volEl) volEl.value = s.volume_pct;
+          document.getElementById('vol-pct').textContent = `${s.volume_pct}%`;
+        }
+        if (typeof s.muted === 'boolean') {
+          muted = s.muted;
+          document.getElementById('mute-btn').textContent = muted ? 'Unmute' : 'Mute';
+        }
+        if (typeof s.win_master_volume === 'number') {
+          const winVolEl = document.getElementById('win-vol');
+          if (document.activeElement !== winVolEl) winVolEl.value = s.win_master_volume;
+          document.getElementById('win-vol-pct').textContent = `${s.win_master_volume}%`;
+        }
+      } catch {}
+    }, 200);
+  </script>
+</body>
+</html>

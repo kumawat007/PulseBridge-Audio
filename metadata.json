@@ -1,0 +1,6 @@
+{
+  "name": "PulseBridge Audio",
+  "description": "Ultra-low-latency cross-device audio bridge and native Windows/Android architecture studio for turning your phone into a real-time microphone or speaker for PC.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

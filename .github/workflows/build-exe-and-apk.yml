@@ -1,0 +1,60 @@
+name: Build PulseBridge Windows EXE and Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, server ]
+
+jobs:
+  web-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --legacy-peer-deps
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Tauri CLI and build Windows NSIS installer (.exe)
+        working-directory: native/pulsebridge-windows
+        run: |
+          npm install
+          npx tauri icon src-tauri/icon-source.png
+          npx tauri build --bundles nsis
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PulseBridge-Windows-EXE
+          path: native/pulsebridge-windows/src-tauri/target/release/bundle/nsis/*.exe
+
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK and CMake
+        run: sdkmanager "ndk;27.1.12297006" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+      - name: Build Android Release APK
+        working-directory: native/pulsebridge-android
+        run: gradle assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PulseBridge-Android-APK
+          path: native/pulsebridge-android/app/build/outputs/apk/release/*.apk
