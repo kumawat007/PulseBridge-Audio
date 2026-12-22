@@ -1,12 +1,14 @@
 use audiopus::{
     coder::{Decoder as OpusDecoder, Encoder as OpusEncoder},
     packet::Packet,
-    Application, Bitrate, Channels, MutSignals, SampleRate,
+    Application, Bandwidth, Bitrate, Channels, MutSignals, SampleRate, Signal,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::{traits::*, HeapRb};
 use serde::Serialize;
 use std::net::UdpSocket;
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex,
@@ -25,6 +27,50 @@ pub const MAGIC: u16 = 0x5042; // "PB"
 pub const FLAG_HELLO: u8 = 0x01;
 pub const FLAG_OPUS: u8 = 0x03;
 pub const FLAG_CONTROL: u8 = 0x04;
+pub const FLAG_PCM16: u8 = 0x05; // Lossless 48kHz / 16-bit stereo (0.0ms codec delay)
+
+#[cfg(windows)]
+#[link(name = "ws2_32")]
+extern "system" {
+    fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+}
+
+/// Tag outgoing UDP audio packets with DSCP EF (0xB8) for WMM Wi-Fi low-delay priority
+fn apply_low_delay_qos(socket: &UdpSocket) {
+    #[cfg(windows)]
+    unsafe {
+        const IPPROTO_IP: i32 = 0;
+        const IP_TOS: i32 = 3;
+        let tos: i32 = 0xB8;
+        let _ = setsockopt(
+            socket.as_raw_socket() as usize,
+            IPPROTO_IP,
+            IP_TOS,
+            &tos as *const i32 as *const u8,
+            std::mem::size_of::<i32>() as i32,
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = socket;
+}
+
+pub fn encode_pcm16_packet(seq: u32, frame_frames: usize, frame: &[f32], out: &mut [u8]) -> Option<usize> {
+    let payload_bytes = frame.len() * 2;
+    if out.len() < 11 + payload_bytes {
+        return None;
+    }
+    out[0..2].copy_from_slice(&MAGIC.to_le_bytes());
+    out[2..6].copy_from_slice(&seq.to_le_bytes());
+    out[6..8].copy_from_slice(&(frame_frames as u16).to_le_bytes());
+    out[8..10].copy_from_slice(&1536u16.to_le_bytes());
+    out[10] = FLAG_PCM16;
+    for (i, &sample) in frame.iter().enumerate() {
+        let s = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
+        let idx = 11 + i * 2;
+        out[idx..idx + 2].copy_from_slice(&s.to_le_bytes());
+    }
+    Some(11 + payload_bytes)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BridgeMode {
@@ -33,26 +79,40 @@ pub enum BridgeMode {
     Both,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AudioQualityProfile {
     pub frame_frames: usize,
     pub bitrate_bps: i32,
+    pub is_lossless_pcm: bool,
+    pub packet_loss_perc: u8,
 }
 
 impl AudioQualityProfile {
     pub fn from_name(name: Option<&str>) -> Self {
         match name.unwrap_or("studio") {
+            "lossless" => Self {
+                frame_frames: 240, // 5ms (960B payload + 11B header = 971B UDP, zero MTU fragmentation)
+                bitrate_bps: 1_536_000,
+                is_lossless_pcm: true,
+                packet_loss_perc: 0,
+            },
             "low_latency" => Self {
                 frame_frames: 240, // 5ms
                 bitrate_bps: 384_000,
+                is_lossless_pcm: false,
+                packet_loss_perc: 10,
             },
             "stable" => Self {
                 frame_frames: 960, // 20ms
                 bitrate_bps: 256_000,
+                is_lossless_pcm: false,
+                packet_loss_perc: 15,
             },
             _ => Self {
                 frame_frames: 480, // 10ms
                 bitrate_bps: 510_000,
+                is_lossless_pcm: false,
+                packet_loss_perc: 10,
             },
         }
     }
@@ -504,6 +564,7 @@ pub fn spawn_pc_speaker_sender(
 
     let socket = UdpSocket::bind("0.0.0.0:0")
         .map_err(|e| format!("Failed to open UDP sender socket: {e}"))?;
+    apply_low_delay_qos(&socket);
 
     // Lock-free queue between WASAPI callback and Opus encoder thread (zero callback allocations!)
     let rb = HeapRb::<f32>::new((SAMPLE_RATE as usize * CHANNELS) / 2);
@@ -574,22 +635,28 @@ pub fn spawn_pc_speaker_sender(
             return;
         }
 
-        let Ok(mut encoder) =
-            OpusEncoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio)
-        else {
-            set_error(&last_error, "Failed to initialize Opus encoder".to_string());
-            return;
+        let mut encoder_opt = if quality.is_lossless_pcm {
+            None
+        } else {
+            let Ok(mut enc) = OpusEncoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio) else {
+                set_error(&last_error, "Failed to initialize Opus encoder".to_string());
+                return;
+            };
+            let _ = enc.set_bitrate(Bitrate::BitsPerSecond(quality.bitrate_bps));
+            let _ = enc.set_signal(Signal::Music);
+            let _ = enc.set_bandwidth(Bandwidth::Fullband);
+            let _ = enc.set_complexity(10);
+            let _ = enc.set_inband_fec(true);
+            let _ = enc.set_packet_loss_perc(quality.packet_loss_perc);
+            let _ = enc.set_vbr(false);
+            Some(enc)
         };
-        let _ = encoder.set_bitrate(Bitrate::BitsPerSecond(quality.bitrate_bps));
-        let _ = encoder.set_inband_fec(true);
-        let _ = encoder.set_packet_loss_perc(5);
-        let _ = encoder.set_vbr(false);
 
         let frame_frames = quality.frame_frames.clamp(240, MAX_FRAME_FRAMES);
         let frame_samples = frame_frames * CHANNELS;
         let mut seq: u32 = 0;
         let mut frame = vec![0f32; frame_samples];
-        let mut packet = [0u8; 1600];
+        let mut packet = [0u8; 2048];
         let mut cached_dest: Option<(String, std::net::SocketAddr)> = None;
 
         while running.load(Ordering::Relaxed) {
@@ -627,13 +694,22 @@ pub fn spawn_pc_speaker_sender(
                         };
 
                         if let Some(dest) = dest_addr {
-                            if let Ok(encoded_len) = encoder.encode_float(&frame, &mut packet[11..]) {
-                                packet[0..2].copy_from_slice(&MAGIC.to_le_bytes());
-                                packet[2..6].copy_from_slice(&seq.to_le_bytes());
-                                packet[6..8].copy_from_slice(&(frame_frames as u16).to_le_bytes());
-                                packet[8..10].copy_from_slice(&((quality.bitrate_bps / 1000) as u16).to_le_bytes());
-                                packet[10] = FLAG_OPUS;
-                                if socket.send_to(&packet[..11 + encoded_len], dest).is_ok() {
+                            let pkt_len = if quality.is_lossless_pcm {
+                                encode_pcm16_packet(seq, frame_frames, &frame, &mut packet)
+                            } else if let Some(ref mut encoder) = encoder_opt {
+                                encoder.encode_float(&frame, &mut packet[11..]).ok().map(|encoded_len| {
+                                    packet[0..2].copy_from_slice(&MAGIC.to_le_bytes());
+                                    packet[2..6].copy_from_slice(&seq.to_le_bytes());
+                                    packet[6..8].copy_from_slice(&(frame_frames as u16).to_le_bytes());
+                                    packet[8..10].copy_from_slice(&((quality.bitrate_bps / 1000) as u16).to_le_bytes());
+                                    packet[10] = FLAG_OPUS;
+                                    11 + encoded_len
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(total_len) = pkt_len {
+                                if socket.send_to(&packet[..total_len], dest).is_ok() {
                                     tx_packets.fetch_add(1, Ordering::Relaxed);
                                 }
                                 seq = seq.wrapping_add(1);
@@ -649,4 +725,44 @@ pub fn spawn_pc_speaker_sender(
     });
 
     Ok(handle)
+}
+
+#[cfg(test)]
+mod packet_v2_tests {
+    use super::*;
+
+    #[test]
+    fn audio_quality_profiles_match_v2_spec() {
+        let lossless = AudioQualityProfile::from_name(Some("lossless"));
+        assert!(lossless.is_lossless_pcm);
+        assert_eq!(lossless.frame_frames, 240);
+
+        let studio = AudioQualityProfile::from_name(Some("studio"));
+        assert!(!studio.is_lossless_pcm);
+        assert_eq!(studio.bitrate_bps, 510_000);
+        assert_eq!(studio.packet_loss_perc, 10);
+
+        let ll = AudioQualityProfile::from_name(Some("low_latency"));
+        assert_eq!(ll.frame_frames, 240);
+        assert_eq!(ll.bitrate_bps, 384_000);
+    }
+
+    #[test]
+    fn lossless_pcm16_packet_roundtrip_and_clamping() {
+        let samples = [0.0f32, 0.5, -0.5, 1.5, -1.5, 0.25];
+        let mut buf = [0u8; 64];
+        let total = encode_pcm16_packet(42, 3, &samples, &mut buf).expect("packet fits");
+        assert_eq!(total, 11 + samples.len() * 2);
+        assert_eq!(u16::from_le_bytes([buf[0], buf[1]]), MAGIC);
+        assert_eq!(u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]), 42);
+        assert_eq!(u16::from_le_bytes([buf[6], buf[7]]), 3);
+        assert_eq!(buf[10], FLAG_PCM16);
+
+        let s0 = i16::from_le_bytes([buf[11], buf[12]]);
+        let s3 = i16::from_le_bytes([buf[17], buf[18]]);
+        let s4 = i16::from_le_bytes([buf[19], buf[20]]);
+        assert_eq!(s0, 0);
+        assert_eq!(s3, 32767);
+        assert_eq!(s4, -32767);
+    }
 }

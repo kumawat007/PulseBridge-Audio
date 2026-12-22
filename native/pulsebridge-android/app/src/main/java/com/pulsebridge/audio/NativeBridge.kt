@@ -6,27 +6,28 @@ object NativeBridge {
         System.loadLibrary("pulsebridge_audio")
     }
 
-    external fun startEngineEx(
-        enableMic: Boolean,
-        enableSpeaker: Boolean,
-        pcIp: String,
-        micPort: Int,
-        speakerPort: Int,
-        externalAudioTrack: Boolean
-    ): Boolean
-    external fun startMicToPc(pcIp: String, port: Int): Boolean
-    external fun startPcToSpeaker(port: Int): Boolean
-    external fun startDuplex(pcIp: String, micPort: Int, speakerPort: Int): Boolean
+    external fun setDefaultStreamValues(sampleRate: Int, framesPerBurst: Int)
+    external fun startReceiver(pcIp: String, controlPort: Int, speakerPort: Int): Boolean
     external fun stop()
     external fun setMuted(muted: Boolean)
     external fun setVolume(volumePct: Int)
     external fun setJitterBufferMs(ms: Int)
-    external fun pullSpeakerPcm(outBuffer: FloatArray, numFrames: Int): Int
     external fun setExternalOutputAllowed(allowed: Boolean, deviceId: Int)
-    external fun getLevelPercent(): Int
+    external fun requestLatencyReset()
+    external fun requestStreamRestart()
+
     external fun isRunning(): Boolean
-    external fun isSpeakerActive(): Boolean
-    external fun isMicActive(): Boolean
+    external fun isStreamActive(): Boolean
+    external fun getLevelPercent(): Int
     external fun getRxPackets(): Int
-    external fun getTxPackets(): Int
+    external fun getLostPackets(): Int
+    external fun getFecRecoveredPackets(): Int
+    external fun getReorderedPackets(): Int
+    external fun getActiveCodecCode(): Int     // 0=Waiting, 1=Opus HD+, 2=Lossless PCM16
+    external fun getStreamSampleRate(): Int
+    external fun getStreamBurstFrames(): Int
+    external fun getStreamBufferFrames(): Int
+    external fun getStreamXRunCount(): Int
+    external fun getStreamApiCode(): Int       // 1=AAudio, 2=OpenSL ES
+    external fun getStreamFormatCode(): Int    // 1=Float32, 2=PCM16
 }

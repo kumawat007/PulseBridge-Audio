@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "PulseBridge",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "identifier": "com.pulsebridge.desktop",
   "build": {
     "frontendDist": "../ui"
@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "PulseBridge HD+",
+        "title": "PulseBridge v2 HD+",
         "width": 460,
         "height": 700,
         "resizable": true,

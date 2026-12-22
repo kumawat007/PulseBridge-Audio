@@ -2,26 +2,45 @@
 #include <opus.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/ip.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
 namespace {
 constexpr int kSampleRate = 48000;
 constexpr int kChannels = 2;
-constexpr int kDefaultFrameFrames = 240; // 5ms
+constexpr int kDefaultFrameFrames = 240; // 5ms @ 48kHz
 constexpr int kMaxFrameFrames = 960;     // 20ms @ 48kHz
 constexpr int kMaxFrameSamples = kMaxFrameFrames * kChannels;
-constexpr uint16_t kMagic = 0x5042;
+constexpr uint16_t kMagic = 0x5042;      // "PB" little-endian
 constexpr uint8_t kFlagHello = 0x01;
 constexpr uint8_t kFlagOpus = 0x03;
+constexpr uint8_t kFlagPcm16 = 0x05;     // Lossless 48kHz/16-bit stereo (0ms codec delay)
+constexpr size_t kReorderSlots = 32;     // Power of 2 sequence window
+
+inline int64_t nowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+inline float softLimit(float x) {
+    const float ax = std::abs(x);
+    if (ax <= 0.90f) return x;
+    const float excess = ax - 0.90f;
+    const float shaped = 0.90f + 0.095f * (excess / (0.095f + excess));
+    return x >= 0.0f ? shaped : -shaped;
+}
 
 template <size_t Capacity>
 class SpscRingBuffer {
@@ -66,110 +85,174 @@ private:
     std::atomic<size_t> writeIdx_{0};
     std::atomic<size_t> readIdx_{0};
 };
+
+struct ReorderSlot {
+    bool occupied = false;
+    uint32_t seq = 0;
+    uint8_t flags = 0;
+    uint16_t frames = 0;
+    uint16_t len = 0;
+    std::array<uint8_t, 2048> payload{};
+};
 } // namespace
 
+/**
+ * PulseBridge v2.0.0 — Pure PC -> Bluetooth TWS / Headphones Oboe Engine
+ * - Native AAudio via Google Oboe 1.9.3 with Float32 primary (zero extra quantization into A2DP/LE Audio)
+ * - Automatic LatencyTuner (starts at 2 * framesPerBurst, adapts upward only on real xRuns)
+ * - Zero Shizuku, Zero Microphone, Zero Developer Mode, Zero Hidden APIs
+ * - 32-slot UDP sequence reorder buffer + true Opus In-Band FEC (decode_fec = 1) + Lossless PCM16 (0ms codec delay)
+ */
 class PulseOboeEngine : public oboe::AudioStreamDataCallback,
                         public oboe::AudioStreamErrorCallback {
 public:
-    ~PulseOboeEngine() { stop(); }
+    ~PulseOboeEngine() override { stop(); }
 
-    bool startEngineEx(
-        bool enableMic,
-        bool enableSpeaker,
-        const std::string& pcIp,
-        int micPort,
-        int speakerPort,
-        bool externalAudioTrack
-    ) {
-        return startEngine(enableMic, enableSpeaker, pcIp, micPort, speakerPort, externalAudioTrack);
+    void setDefaultStreamValues(int sampleRate, int framesPerBurst) {
+        if (sampleRate >= 8000 && sampleRate <= 192000) {
+            oboe::DefaultStreamValues::SampleRate = sampleRate;
+        }
+        if (framesPerBurst >= 32 && framesPerBurst <= 4096) {
+            oboe::DefaultStreamValues::FramesPerBurst = framesPerBurst;
+        }
     }
 
-    bool startMicToPc(const std::string& pcIp, int micPort) {
-        return startEngine(true, false, pcIp, micPort, 59151, false);
+    bool startReceiver(const std::string& pcIp, int controlPort, int speakerPort) {
+        stop();
+
+        targetIp_ = pcIp;
+        controlPort_ = controlPort;
+        speakerPort_ = speakerPort;
+        primed_ = false;
+        fracPhase_ = 0.0;
+        prevL_ = prevR_ = currL_ = currR_ = 0.0f;
+        lastPacketFrames_ = kDefaultFrameFrames;
+
+        rxPackets_.store(0, std::memory_order_relaxed);
+        lostPackets_.store(0, std::memory_order_relaxed);
+        fecRecoveredPackets_.store(0, std::memory_order_relaxed);
+        reorderedPackets_.store(0, std::memory_order_relaxed);
+        activeCodecCode_.store(0, std::memory_order_relaxed);
+        streamSampleRate_.store(0, std::memory_order_relaxed);
+        streamBurstFrames_.store(0, std::memory_order_relaxed);
+        streamBufferFrames_.store(0, std::memory_order_relaxed);
+        streamXRuns_.store(0, std::memory_order_relaxed);
+        streamApiCode_.store(0, std::memory_order_relaxed);
+        streamFormatCode_.store(0, std::memory_order_relaxed);
+
+        hasValidTargetIp_ = false;
+        if (!targetIp_.empty()) {
+            memset(&destAddr_, 0, sizeof(destAddr_));
+            destAddr_.sin_family = AF_INET;
+            destAddr_.sin_port = htons(controlPort_);
+            hasValidTargetIp_ = (inet_pton(AF_INET, targetIp_.c_str(), &destAddr_.sin_addr) == 1);
+        }
+
+        if (hasValidTargetIp_) {
+            helloSockFd_ = socket(AF_INET, SOCK_DGRAM, 0);
+            if (helloSockFd_ >= 0) {
+                int tos = 0xB8; // DSCP EF (low-delay Wi-Fi WMM priority)
+                setsockopt(helloSockFd_, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+            }
+        }
+
+        speakerSockFd_ = socket(AF_INET, SOCK_DGRAM, 0);
+        if (speakerSockFd_ < 0) {
+            stop();
+            return false;
+        }
+        int reuse = 1;
+        setsockopt(speakerSockFd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        int rcvBuf = 262144;
+        setsockopt(speakerSockFd_, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+        timeval tv{0, 8000}; // 8ms timeout drives timely reorder/FEC flush
+        setsockopt(speakerSockFd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        sockaddr_in bindAddr{};
+        bindAddr.sin_family = AF_INET;
+        bindAddr.sin_addr.s_addr = INADDR_ANY;
+        bindAddr.sin_port = htons(speakerPort_);
+        if (bind(speakerSockFd_, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) < 0) {
+            stop();
+            return false;
+        }
+
+        int err = 0;
+        decoder_ = opus_decoder_create(kSampleRate, kChannels, &err);
+        if (!decoder_ || err != OPUS_OK) {
+            stop();
+            return false;
+        }
+
+        running_.store(true, std::memory_order_release);
+
+        if (!openSpeakerStream()) {
+            stop();
+            return false;
+        }
+
+        speakerThread_ = std::thread([this]() { runReceiverLoop(); });
+        if (hasValidTargetIp_ && helloSockFd_ >= 0) {
+            helloThread_ = std::thread([this]() { runHelloLoop(); });
+        }
+        return true;
     }
 
-    bool startPcToSpeaker(int speakerPort) {
-        return startEngine(false, true, "", 59150, speakerPort, false);
-    }
+    void stop() {
+        running_.store(false, std::memory_order_release);
 
-    bool startDuplex(const std::string& pcIp, int micPort, int speakerPort) {
-        return startEngine(true, true, pcIp, micPort, speakerPort, false);
+        if (speakerSockFd_ >= 0) shutdown(speakerSockFd_, SHUT_RDWR);
+        if (helloSockFd_ >= 0) shutdown(helloSockFd_, SHUT_RDWR);
+
+        if (helloThread_.joinable()) helloThread_.join();
+        if (speakerThread_.joinable()) speakerThread_.join();
+
+        closeSpeakerStream();
+
+        if (speakerSockFd_ >= 0) { close(speakerSockFd_); speakerSockFd_ = -1; }
+        if (helloSockFd_ >= 0) { close(helloSockFd_); helloSockFd_ = -1; }
+
+        if (decoder_) {
+            opus_decoder_destroy(decoder_);
+            decoder_ = nullptr;
+        }
+
+        speakerRing_.reset();
+        levelX1000_.store(0, std::memory_order_relaxed);
+        streamActive_.store(false, std::memory_order_relaxed);
+        activeCodecCode_.store(0, std::memory_order_relaxed);
     }
 
     void setMuted(bool muted) { muted_.store(muted, std::memory_order_relaxed); }
     void setVolume(int pct) { volumePct_.store(std::clamp(pct, 0, 200), std::memory_order_relaxed); }
     void setJitterBufferMs(int ms) { jitterMs_.store(std::clamp(ms, 10, 80), std::memory_order_relaxed); }
     void setExternalOutputAllowed(bool allowed, int deviceId) {
-        preferredExternalDeviceId_.store(deviceId, std::memory_order_relaxed);
+        const int prevId = preferredDeviceId_.exchange(deviceId, std::memory_order_relaxed);
         externalOutputAllowed_.store(allowed, std::memory_order_relaxed);
+        // Trigger clean reconnect if Bluetooth target device switched while streaming
+        if (allowed && deviceId > 0 && prevId != 0 && prevId != deviceId && running_.load(std::memory_order_acquire)) {
+            requestStreamRestart();
+        }
     }
-    int getLevelPercent() const { return levelX1000_.load(std::memory_order_relaxed) / 10; }
+    void requestLatencyReset() { resetLatencyRequested_.store(true, std::memory_order_relaxed); }
+    void requestStreamRestart() { restartStreamRequested_.store(true, std::memory_order_relaxed); }
+
     bool isRunning() const { return running_.load(std::memory_order_relaxed); }
-    bool isSpeakerActive() const { return speakerOpened_.load(std::memory_order_relaxed); }
-    bool isMicActive() const { return micOpened_.load(std::memory_order_relaxed); }
+    bool isStreamActive() const { return streamActive_.load(std::memory_order_relaxed); }
+    int getLevelPercent() const { return levelX1000_.load(std::memory_order_relaxed) / 10; }
     int getRxPackets() const { return rxPackets_.load(std::memory_order_relaxed); }
-    int getTxPackets() const { return txPackets_.load(std::memory_order_relaxed); }
+    int getLostPackets() const { return lostPackets_.load(std::memory_order_relaxed); }
+    int getFecRecoveredPackets() const { return fecRecoveredPackets_.load(std::memory_order_relaxed); }
+    int getReorderedPackets() const { return reorderedPackets_.load(std::memory_order_relaxed); }
+    int getActiveCodecCode() const { return activeCodecCode_.load(std::memory_order_relaxed); } // 0=Wait, 1=Opus, 2=PCM16
+    int getStreamSampleRate() const { return streamSampleRate_.load(std::memory_order_relaxed); }
+    int getStreamBurstFrames() const { return streamBurstFrames_.load(std::memory_order_relaxed); }
+    int getStreamBufferFrames() const { return streamBufferFrames_.load(std::memory_order_relaxed); }
+    int getStreamXRunCount() const { return streamXRuns_.load(std::memory_order_relaxed); }
+    int getStreamApiCode() const { return streamApiCode_.load(std::memory_order_relaxed); }       // 1=AAudio, 2=OpenSL
+    int getStreamFormatCode() const { return streamFormatCode_.load(std::memory_order_relaxed); } // 1=Float32, 2=PCM16
 
-    int pullSpeakerPcm(float* samples, int32_t numFrames) {
-        if (!running_.load(std::memory_order_acquire) || numFrames <= 0) {
-            return 0;
-        }
-        renderSpeakerFrames(samples, numFrames);
-        return numFrames;
-    }
-
-    void stop() {
-        running_.store(false, std::memory_order_release);
-
-        if (speakerSockFd_ >= 0) {
-            shutdown(speakerSockFd_, SHUT_RDWR);
-        }
-        if (micSockFd_ >= 0) {
-            shutdown(micSockFd_, SHUT_RDWR);
-        }
-
-        if (micStream_) {
-            micStream_->requestStop();
-            micStream_->close();
-            micStream_.reset();
-        }
-        if (speakerStream_) {
-            speakerStream_->requestStop();
-            speakerStream_->close();
-            speakerStream_.reset();
-        }
-
-        if (helloThread_.joinable()) helloThread_.join();
-        if (micThread_.joinable()) micThread_.join();
-        if (speakerThread_.joinable()) speakerThread_.join();
-
-        if (micSockFd_ >= 0) {
-            close(micSockFd_);
-            micSockFd_ = -1;
-        }
-        if (speakerSockFd_ >= 0) {
-            close(speakerSockFd_);
-            speakerSockFd_ = -1;
-        }
-
-        if (encoder_) {
-            opus_encoder_destroy(encoder_);
-            encoder_ = nullptr;
-        }
-        if (decoder_) {
-            opus_decoder_destroy(decoder_);
-            decoder_ = nullptr;
-        }
-
-        micRing_.reset();
-        speakerRing_.reset();
-        micEnabled_ = false;
-        speakerEnabled_ = false;
-        micOpened_.store(false, std::memory_order_relaxed);
-        speakerOpened_.store(false, std::memory_order_relaxed);
-        levelX1000_.store(0, std::memory_order_relaxed);
-    }
-
+    // Strictly real-time callback: zero mutexes, zero allocations, zero sleeps, zero I/O
     oboe::DataCallbackResult onAudioReady(
         oboe::AudioStream* audioStream,
         void* audioData,
@@ -179,46 +262,21 @@ public:
             return oboe::DataCallbackResult::Stop;
         }
 
-        if (audioStream == micStream_.get()) {
-            const float gain = muted_.load(std::memory_order_relaxed)
-                                   ? 0.0f
-                                   : static_cast<float>(volumePct_.load(std::memory_order_relaxed)) / 100.0f;
-            const int ch = micChannels_;
-            float stereoBuf[1024];
-            float peak = 0.0f;
-            int32_t offset = 0;
-
-            while (offset < numFrames) {
-                const int32_t chunk = std::min<int32_t>(numFrames - offset, 512);
-                if (micIsInt16_) {
-                    const auto* in = static_cast<const int16_t*>(audioData) + (offset * ch);
-                    for (int32_t i = 0; i < chunk; ++i) {
-                        float l = (static_cast<float>(in[i * ch]) / 32768.0f) * gain;
-                        float r = ch >= 2 ? (static_cast<float>(in[i * ch + 1]) / 32768.0f) * gain : l;
-                        stereoBuf[i * 2] = l;
-                        stereoBuf[i * 2 + 1] = r;
-                        peak = std::max(peak, std::max(std::abs(l), std::abs(r)));
-                    }
-                } else {
-                    const auto* in = static_cast<const float*>(audioData) + (offset * ch);
-                    for (int32_t i = 0; i < chunk; ++i) {
-                        float l = in[i * ch] * gain;
-                        float r = ch >= 2 ? in[i * ch + 1] * gain : l;
-                        stereoBuf[i * 2] = l;
-                        stereoBuf[i * 2 + 1] = r;
-                        peak = std::max(peak, std::max(std::abs(l), std::abs(r)));
-                    }
+        if (latencyTuner_) {
+            if (resetLatencyRequested_.exchange(false, std::memory_order_relaxed)) {
+                latencyTuner_->requestReset();
+            }
+            latencyTuner_->tune();
+            if (audioStream) {
+                streamBufferFrames_.store(audioStream->getBufferSizeInFrames(), std::memory_order_relaxed);
+                auto xr = audioStream->getXRunCount();
+                if (xr) {
+                    streamXRuns_.store(xr.value(), std::memory_order_relaxed);
                 }
-                micRing_.push(stereoBuf, static_cast<size_t>(chunk) * 2);
-                offset += chunk;
             }
-            if (!speakerEnabled_ || rxPackets_.load(std::memory_order_relaxed) == 0) {
-                levelX1000_.store(static_cast<int>(std::min(1.0f, peak) * 1000.0f), std::memory_order_relaxed);
-            }
-            return oboe::DataCallbackResult::Continue;
         }
 
-        if (speakerIsInt16_) {
+        if (speakerIsInt16_.load(std::memory_order_relaxed)) {
             float scratch[1024];
             auto* out16 = static_cast<int16_t*>(audioData);
             int32_t offset = 0;
@@ -237,14 +295,19 @@ public:
         return oboe::DataCallbackResult::Continue;
     }
 
-    void onErrorAfterClose(oboe::AudioStream* stream, oboe::Result error) override {
-        if (error == oboe::Result::ErrorDisconnected && running_.load(std::memory_order_acquire)) {
-            if (stream == micStream_.get() && micEnabled_) {
-                openMicStream();
-            } else if (stream == speakerStream_.get() && speakerEnabled_ && !externalAudioTrack_) {
-                openSpeakerStream();
-            }
+    // Per Oboe TechNote_Disconnect & TechNote_HowToAvoidCrashes:
+    // Handle ALL error codes (including Android 11 ErrorTimeout) and never reset() stream mid-close
+    void onErrorAfterClose(oboe::AudioStream* stream, oboe::Result /*error*/) override {
+        streamActive_.store(false, std::memory_order_relaxed);
+        if (!running_.load(std::memory_order_acquire)) return;
+        bool expected = false;
+        if (!reconnecting_.compare_exchange_strong(expected, true)) return;
+
+        usleep(120000);
+        if (running_.load(std::memory_order_acquire)) {
+            openSpeakerStream(stream);
         }
+        reconnecting_.store(false, std::memory_order_release);
     }
 
 private:
@@ -254,7 +317,6 @@ private:
                                ? 0.0f
                                : static_cast<float>(volumePct_.load(std::memory_order_relaxed)) / 100.0f;
 
-        // Speaker playback gated when user enforces Headphones/AUX/Bluetooth-only mode
         if (!externalOutputAllowed_.load(std::memory_order_relaxed)) {
             float discard[kMaxFrameSamples];
             while (speakerRing_.available() >= kMaxFrameSamples) {
@@ -262,19 +324,19 @@ private:
             }
             primed_ = false;
             std::fill(samples, samples + totalSamples, 0.0f);
+            levelX1000_.store(0, std::memory_order_relaxed);
             return;
         }
 
         const size_t jitterSamples = static_cast<size_t>(jitterMs_.load(std::memory_order_relaxed)) * 48 * kChannels;
-        const size_t maxBacklogSamples = jitterSamples + static_cast<size_t>(48 * 180 * kChannels);
+        const size_t maxBacklogSamples = jitterSamples + static_cast<size_t>(48 * 140 * kChannels);
         size_t avail = speakerRing_.available();
         if (avail > maxBacklogSamples) {
-            // Drop stale Wi-Fi burst backlog down to target jitter + 20ms to keep TWS video/gaming lip-sync tight
-            const size_t keepTarget = jitterSamples + static_cast<size_t>(48 * 20 * kChannels);
+            // Trim stale Wi-Fi burst lag down to target jitter + 15ms for tight video/gaming sync
+            const size_t keepTarget = jitterSamples + static_cast<size_t>(48 * 15 * kChannels);
             float discard[kMaxFrameSamples];
             while (avail > keepTarget && speakerRing_.available() >= kMaxFrameSamples) {
-                size_t popped = speakerRing_.pop(discard, kMaxFrameSamples);
-                if (popped == 0) break;
+                if (speakerRing_.pop(discard, kMaxFrameSamples) == 0) break;
                 avail = speakerRing_.available();
             }
         }
@@ -289,17 +351,9 @@ private:
         const ssize_t error = static_cast<ssize_t>(avail) - static_cast<ssize_t>(jitterSamples);
         const ssize_t deadband = static_cast<ssize_t>(480 * kChannels); // 10ms tolerance
         double step = 1.0;
-        if (error > static_cast<ssize_t>(48 * 50 * kChannels)) step = 1.005;
+        if (error > static_cast<ssize_t>(48 * 45 * kChannels)) step = 1.005;
         else if (error > deadband * 2) step = 1.0015;
         else if (error < -deadband) step = 0.9985;
-
-        auto softLimit = [](float x) -> float {
-            const float ax = std::abs(x);
-            if (ax <= 0.90f) return x;
-            const float excess = ax - 0.90f;
-            const float shaped = 0.90f + 0.095f * (excess / (0.095f + excess));
-            return x >= 0.0f ? shaped : -shaped;
-        };
 
         float peak = 0.0f;
         for (int32_t f = 0; f < numFrames; ++f) {
@@ -327,183 +381,101 @@ private:
         levelX1000_.store(static_cast<int>(std::min(1.0f, peak) * 1000.0f), std::memory_order_relaxed);
     }
 
-    bool tryOpenMic(oboe::ChannelCount ch, oboe::AudioFormat fmt, oboe::PerformanceMode perf) {
-        micStream_.reset();
-        oboe::AudioStreamBuilder builder;
-        builder.setDirection(oboe::Direction::Input)
-            ->setPerformanceMode(perf)
-            ->setSharingMode(oboe::SharingMode::Shared)
-            ->setFormat(fmt)
-            ->setChannelCount(ch)
-            ->setSampleRate(kSampleRate)
-            ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium)
-            ->setInputPreset(oboe::InputPreset::VoiceRecognition)
-            ->setDataCallback(this)
-            ->setErrorCallback(this);
-
-        if (builder.openStream(micStream_) != oboe::Result::OK || !micStream_) {
-            return false;
-        }
-        micChannels_ = micStream_->getChannelCount();
-        micIsInt16_ = (micStream_->getFormat() == oboe::AudioFormat::I16);
-        const int32_t burst = micStream_->getFramesPerBurst();
-        if (burst > 0) {
-            micStream_->setBufferSizeInFrames(burst * 2);
-        }
-        if (micStream_->requestStart() != oboe::Result::OK) {
-            micStream_->close();
-            micStream_.reset();
-            return false;
-        }
-        return true;
-    }
-
-    bool openMicStream() {
-        const bool ok =
-            tryOpenMic(oboe::ChannelCount::Stereo, oboe::AudioFormat::Float, oboe::PerformanceMode::LowLatency) ||
-            tryOpenMic(oboe::ChannelCount::Mono, oboe::AudioFormat::Float, oboe::PerformanceMode::LowLatency) ||
-            tryOpenMic(oboe::ChannelCount::Mono, oboe::AudioFormat::Float, oboe::PerformanceMode::None) ||
-            tryOpenMic(oboe::ChannelCount::Mono, oboe::AudioFormat::I16, oboe::PerformanceMode::None);
-        micOpened_.store(ok, std::memory_order_relaxed);
-        return ok;
-    }
-
-    bool tryOpenSpeaker(oboe::AudioFormat fmt, oboe::PerformanceMode perf) {
-        speakerStream_.reset();
+    bool tryOpenSpeaker(oboe::AudioFormat fmt, oboe::PerformanceMode perf, int deviceId) {
+        std::shared_ptr<oboe::AudioStream> candidate;
         oboe::AudioStreamBuilder builder;
         builder.setDirection(oboe::Direction::Output)
-            ->setPerformanceMode(perf)
             ->setSharingMode(oboe::SharingMode::Shared)
+            ->setPerformanceMode(perf)
             ->setFormat(fmt)
             ->setChannelCount(oboe::ChannelCount::Stereo)
             ->setSampleRate(kSampleRate)
-            ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium)
+            ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::High)
             ->setUsage(oboe::Usage::Media)
             ->setContentType(oboe::ContentType::Music)
+            ->setSpatializationBehavior(oboe::SpatializationBehavior::Never)
             ->setDataCallback(this)
             ->setErrorCallback(this);
+        if (deviceId > 0) {
+            builder.setDeviceId(deviceId);
+        }
 
-        if (builder.openStream(speakerStream_) != oboe::Result::OK || !speakerStream_) {
+        if (builder.openStream(candidate) != oboe::Result::OK || !candidate) {
             return false;
         }
-        speakerIsInt16_ = (speakerStream_->getFormat() == oboe::AudioFormat::I16);
-        const int32_t burst = speakerStream_->getFramesPerBurst();
+
+        const int32_t burst = candidate->getFramesPerBurst();
         if (burst > 0) {
-            speakerStream_->setBufferSizeInFrames(burst * 2);
+            candidate->setBufferSizeInFrames(burst * 2);
         }
-        if (speakerStream_->requestStart() != oboe::Result::OK) {
-            speakerStream_->close();
+
+        // Assign format, tuner, and stream strictly BEFORE requestStart() so zero races occur inside onAudioReady()
+        const bool isInt16 = (candidate->getFormat() == oboe::AudioFormat::I16);
+        speakerIsInt16_.store(isInt16, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(streamMutex_);
+            if (candidate->getAudioApi() == oboe::AudioApi::AAudio) {
+                latencyTuner_ = std::make_unique<oboe::LatencyTuner>(*candidate);
+            } else {
+                latencyTuner_.reset();
+            }
+            speakerStream_ = candidate;
+        }
+
+        if (candidate->requestStart() != oboe::Result::OK) {
+            std::lock_guard<std::mutex> lock(streamMutex_);
+            latencyTuner_.reset();
             speakerStream_.reset();
+            candidate->close();
             return false;
         }
+
+        streamSampleRate_.store(candidate->getSampleRate(), std::memory_order_relaxed);
+        streamBurstFrames_.store(burst, std::memory_order_relaxed);
+        streamBufferFrames_.store(candidate->getBufferSizeInFrames(), std::memory_order_relaxed);
+        streamApiCode_.store(candidate->getAudioApi() == oboe::AudioApi::AAudio ? 1 : 2, std::memory_order_relaxed);
+        streamFormatCode_.store(isInt16 ? 2 : 1, std::memory_order_relaxed);
+        streamActive_.store(true, std::memory_order_relaxed);
         return true;
     }
 
-    bool openSpeakerStream() {
-        // Prefer universal 16-bit PCM first on Android output streams for wired AUX HAL compatibility
-        const bool ok =
-            tryOpenSpeaker(oboe::AudioFormat::I16, oboe::PerformanceMode::LowLatency) ||
-            tryOpenSpeaker(oboe::AudioFormat::I16, oboe::PerformanceMode::None) ||
-            tryOpenSpeaker(oboe::AudioFormat::Float, oboe::PerformanceMode::LowLatency) ||
-            tryOpenSpeaker(oboe::AudioFormat::Float, oboe::PerformanceMode::None);
-        speakerOpened_.store(ok, std::memory_order_relaxed);
+    bool openSpeakerStream(oboe::AudioStream* alreadyClosedStream = nullptr) {
+        // Strictly stop/close any prior stream FIRST so only one onAudioReady callback thread can ever exist
+        closeSpeakerStream(alreadyClosedStream);
+
+        const int targetId = preferredDeviceId_.load(std::memory_order_relaxed);
+        bool ok = false;
+        if (targetId > 0) {
+            ok = tryOpenSpeaker(oboe::AudioFormat::Float, oboe::PerformanceMode::LowLatency, targetId) ||
+                 tryOpenSpeaker(oboe::AudioFormat::Float, oboe::PerformanceMode::None, targetId) ||
+                 tryOpenSpeaker(oboe::AudioFormat::I16, oboe::PerformanceMode::LowLatency, targetId) ||
+                 tryOpenSpeaker(oboe::AudioFormat::I16, oboe::PerformanceMode::None, targetId);
+        }
+        if (!ok) {
+            // Fallback to OS default Bluetooth/external output if explicit ID rejected
+            ok = tryOpenSpeaker(oboe::AudioFormat::Float, oboe::PerformanceMode::LowLatency, oboe::kUnspecified) ||
+                 tryOpenSpeaker(oboe::AudioFormat::Float, oboe::PerformanceMode::None, oboe::kUnspecified) ||
+                 tryOpenSpeaker(oboe::AudioFormat::I16, oboe::PerformanceMode::LowLatency, oboe::kUnspecified) ||
+                 tryOpenSpeaker(oboe::AudioFormat::I16, oboe::PerformanceMode::None, oboe::kUnspecified);
+        }
+        if (!ok) {
+            streamActive_.store(false, std::memory_order_relaxed);
+        }
         return ok;
     }
 
-    bool startEngine(
-        bool enableMic,
-        bool enableSpeaker,
-        const std::string& pcIp,
-        int micPort,
-        int speakerPort,
-        bool externalAudioTrack
-    ) {
-        stop();
-        micEnabled_ = enableMic;
-        speakerEnabled_ = enableSpeaker;
-        externalAudioTrack_ = externalAudioTrack;
-        targetIp_ = pcIp;
-        micPort_ = micPort;
-        speakerPort_ = speakerPort;
-        primed_ = false;
-        fracPhase_ = 0.0;
-        lastPacketFrames_ = kDefaultFrameFrames;
-        rxPackets_.store(0, std::memory_order_relaxed);
-        txPackets_.store(0, std::memory_order_relaxed);
-
-        hasValidTargetIp_ = false;
-        if (!targetIp_.empty()) {
-            memset(&destAddr_, 0, sizeof(destAddr_));
-            destAddr_.sin_family = AF_INET;
-            destAddr_.sin_port = htons(micPort_);
-            hasValidTargetIp_ = (inet_pton(AF_INET, targetIp_.c_str(), &destAddr_.sin_addr) == 1);
+    void closeSpeakerStream(oboe::AudioStream* alreadyClosedStream = nullptr) {
+        std::shared_ptr<oboe::AudioStream> oldStream;
+        {
+            std::lock_guard<std::mutex> lock(streamMutex_);
+            oldStream = std::move(speakerStream_);
+            latencyTuner_.reset();
         }
-
-        if (hasValidTargetIp_) {
-            micSockFd_ = socket(AF_INET, SOCK_DGRAM, 0);
-            if (micEnabled_ && micSockFd_ >= 0) {
-                int err = 0;
-                encoder_ = opus_encoder_create(kSampleRate, kChannels, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &err);
-                if (encoder_ && err == OPUS_OK) {
-                    opus_encoder_ctl(encoder_, OPUS_SET_BITRATE(384000));
-                    opus_encoder_ctl(encoder_, OPUS_SET_INBAND_FEC(1));
-                    opus_encoder_ctl(encoder_, OPUS_SET_PACKET_LOSS_PERC(5));
-                } else {
-                    if (encoder_) opus_encoder_destroy(encoder_);
-                    encoder_ = nullptr;
-                }
-            }
+        if (oldStream && oldStream.get() != alreadyClosedStream) {
+            oldStream->requestStop();
+            oldStream->close();
         }
-
-        if (speakerEnabled_) {
-            speakerSockFd_ = socket(AF_INET, SOCK_DGRAM, 0);
-            if (speakerSockFd_ < 0) { stop(); return false; }
-
-            int reuse = 1;
-            setsockopt(speakerSockFd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-            int rcvBuf = 262144;
-            setsockopt(speakerSockFd_, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
-
-            sockaddr_in bindAddr{};
-            bindAddr.sin_family = AF_INET;
-            bindAddr.sin_addr.s_addr = INADDR_ANY;
-            bindAddr.sin_port = htons(speakerPort_);
-            if (bind(speakerSockFd_, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) < 0) {
-                stop();
-                return false;
-            }
-            timeval tv{0, 50000};
-            setsockopt(speakerSockFd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-            int err = 0;
-            decoder_ = opus_decoder_create(kSampleRate, kChannels, &err);
-            if (!decoder_ || err != OPUS_OK) { stop(); return false; }
-        }
-
-        running_.store(true, std::memory_order_release);
-
-        if (speakerEnabled_) {
-            if (externalAudioTrack_) {
-                speakerOpened_.store(true, std::memory_order_relaxed);
-            } else if (!openSpeakerStream()) {
-                stop();
-                return false;
-            }
-        }
-
-        // Do not abort PC->Phone speaker playback if mic hardware refuses to open
-        const bool micStreamReady = micEnabled_ && hasValidTargetIp_ && encoder_ != nullptr && openMicStream();
-
-        if (speakerEnabled_) {
-            speakerThread_ = std::thread([this]() { runReceiverLoop(); });
-        }
-        if (micStreamReady) {
-            micThread_ = std::thread([this]() { runSenderLoop(); });
-        }
-        if (hasValidTargetIp_) {
-            helloThread_ = std::thread([this]() { runHelloLoop(); });
-        }
-        return true;
+        streamActive_.store(false, std::memory_order_relaxed);
     }
 
     void runHelloLoop() {
@@ -511,144 +483,228 @@ private:
         std::memcpy(hello, &kMagic, 2);
         hello[10] = kFlagHello;
         while (running_.load(std::memory_order_acquire)) {
-            if (micSockFd_ >= 0) {
-                sendto(
-                    micSockFd_,
-                    hello,
-                    sizeof(hello),
-                    0,
-                    reinterpret_cast<sockaddr*>(&destAddr_),
-                    sizeof(destAddr_)
-                );
-            } else if (speakerSockFd_ >= 0) {
-                sendto(
-                    speakerSockFd_,
-                    hello,
-                    sizeof(hello),
-                    0,
-                    reinterpret_cast<sockaddr*>(&destAddr_),
-                    sizeof(destAddr_)
-                );
-            }
+            sendto(
+                helloSockFd_,
+                hello,
+                sizeof(hello),
+                0,
+                reinterpret_cast<sockaddr*>(&destAddr_),
+                sizeof(destAddr_)
+            );
             for (int i = 0; i < 10 && running_.load(std::memory_order_acquire); ++i) {
                 usleep(50000);
             }
         }
     }
 
-    void runSenderLoop() {
-        float frame[kDefaultFrameFrames * kChannels];
-        uint8_t packet[1500];
-        uint32_t seq = 0;
-        while (running_.load(std::memory_order_acquire)) {
-            if (micRing_.available() >= kDefaultFrameFrames * kChannels) {
-                if (micRing_.pop(frame, kDefaultFrameFrames * kChannels) == kDefaultFrameFrames * kChannels) {
-                    std::memcpy(packet, &kMagic, 2);
-                    std::memcpy(packet + 2, &seq, 4);
-                    uint16_t framesField = kDefaultFrameFrames;
-                    std::memcpy(packet + 6, &framesField, 2);
-                    std::memset(packet + 8, 0, 2);
-                    packet[10] = kFlagOpus;
-                    int encoded = opus_encode_float(
-                        encoder_, frame, kDefaultFrameFrames, packet + 11, sizeof(packet) - 11
-                    );
-                    if (encoded > 0) {
-                        sendto(
-                            micSockFd_,
-                            packet,
-                            11 + encoded,
-                            0,
-                            reinterpret_cast<sockaddr*>(&destAddr_),
-                            sizeof(destAddr_)
-                        );
-                        txPackets_.fetch_add(1, std::memory_order_relaxed);
-                        ++seq;
-                    }
-                }
-            } else {
-                usleep(1500);
+    void decodeAndPush(const ReorderSlot& slot, float* pcm) {
+        if (slot.flags == kFlagPcm16) {
+            // Lossless uncompressed 48kHz / 16-bit stereo PCM (0.0ms codec latency)
+            const size_t sampleCount = static_cast<size_t>(slot.len) / 2;
+            const size_t clamped = std::min(sampleCount, static_cast<size_t>(kMaxFrameSamples));
+            for (size_t i = 0; i < clamped; ++i) {
+                int16_t s = 0;
+                std::memcpy(&s, slot.payload.data() + (i * 2), 2);
+                pcm[i] = static_cast<float>(s) / 32768.0f;
+            }
+            speakerRing_.push(pcm, clamped);
+            activeCodecCode_.store(2, std::memory_order_relaxed);
+            rxPackets_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        if (slot.flags == kFlagOpus) {
+            int decodedFrames = opus_decode_float(
+                decoder_,
+                slot.payload.data(),
+                static_cast<opus_int32>(slot.len),
+                pcm,
+                kMaxFrameFrames,
+                0
+            );
+            if (decodedFrames > 0) {
+                lastPacketFrames_ = std::clamp(decodedFrames, 120, kMaxFrameFrames);
+                speakerRing_.push(pcm, static_cast<size_t>(decodedFrames) * kChannels);
+                activeCodecCode_.store(1, std::memory_order_relaxed);
+                rxPackets_.fetch_add(1, std::memory_order_relaxed);
             }
         }
     }
 
     void runReceiverLoop() {
+        std::array<ReorderSlot, kReorderSlots> slots{};
         uint8_t packet[2048];
-        float pcm[kMaxFrameSamples * 2];
-        bool hasSeq = false;
-        uint32_t lastSeq = 0;
+        float pcm[kMaxFrameSamples];
+        bool initialized = false;
+        uint32_t nextSeq = 0;
+        uint32_t highestSeq = 0;
+        int64_t waitStartMs = 0;
+
+        auto resetReorder = [&](uint32_t startSeq) {
+            for (auto& s : slots) s.occupied = false;
+            nextSeq = startSeq;
+            highestSeq = startSeq;
+            waitStartMs = 0;
+            initialized = true;
+        };
 
         while (running_.load(std::memory_order_acquire)) {
-            ssize_t len = recvfrom(speakerSockFd_, packet, sizeof(packet), 0, nullptr, nullptr);
-            if (len <= 11) continue;
-            uint16_t magic = 0;
-            std::memcpy(&magic, packet, 2);
-            if (magic != kMagic) continue;
-
-            uint32_t seq = 0;
-            std::memcpy(&seq, packet + 2, 4);
-            uint16_t pktFrames = 0;
-            std::memcpy(&pktFrames, packet + 6, 2);
-            if (pktFrames >= 120 && pktFrames <= kMaxFrameFrames) {
-                lastPacketFrames_ = pktFrames;
+            if (restartStreamRequested_.exchange(false, std::memory_order_relaxed)) {
+                openSpeakerStream();
             }
 
-            if (hasSeq) {
-                uint32_t gap = seq - lastSeq;
-                if (gap > 1 && gap <= 4) {
-                    for (uint32_t g = 1; g < gap; ++g) {
-                        int plcFrames = opus_decode_float(decoder_, nullptr, 0, pcm, lastPacketFrames_, 0);
-                        if (plcFrames > 0) speakerRing_.push(pcm, static_cast<size_t>(plcFrames) * kChannels);
+            ssize_t len = recvfrom(speakerSockFd_, packet, sizeof(packet), 0, nullptr, nullptr);
+            if (len > 11) {
+                uint16_t magic = 0;
+                std::memcpy(&magic, packet, 2);
+                if (magic == kMagic) {
+                    const uint8_t flags = packet[10];
+                    if (flags == kFlagOpus || flags == kFlagPcm16) {
+                        uint32_t seq = 0;
+                        std::memcpy(&seq, packet + 2, 4);
+                        uint16_t pktFrames = 0;
+                        std::memcpy(&pktFrames, packet + 6, 2);
+                        const uint16_t payloadLen = static_cast<uint16_t>(std::min<ssize_t>(len - 11, 2048));
+
+                        if (!initialized) {
+                            resetReorder(seq);
+                        } else {
+                            const int32_t diffFromNext = static_cast<int32_t>(seq - nextSeq);
+                            if (diffFromNext < -1000 || diffFromNext > 24) {
+                                // Sender restarted or major jump -> re-sync cleanly
+                                resetReorder(seq);
+                            } else if (diffFromNext < 0) {
+                                // Already played/expired late packet
+                                continue;
+                            } else if (diffFromNext > 0 && !slots[nextSeq & (kReorderSlots - 1)].occupied) {
+                                // Track gap arrival; if nextSeq fills later before timeout it was reordered
+                            }
+                        }
+
+                        ReorderSlot& dst = slots[seq & (kReorderSlots - 1)];
+                        const bool closingGap = (initialized && seq == nextSeq &&
+                                                 static_cast<int32_t>(highestSeq - nextSeq) > 0);
+                        dst.occupied = true;
+                        dst.seq = seq;
+                        dst.flags = flags;
+                        dst.frames = (pktFrames >= 120 && pktFrames <= kMaxFrameFrames) ? pktFrames : lastPacketFrames_;
+                        dst.len = payloadLen;
+                        std::memcpy(dst.payload.data(), packet + 11, payloadLen);
+
+                        if (static_cast<int32_t>(seq - highestSeq) > 0) {
+                            highestSeq = seq;
+                        }
+                        if (closingGap) {
+                            reorderedPackets_.fetch_add(1, std::memory_order_relaxed);
+                        }
                     }
                 }
             }
-            hasSeq = true;
-            lastSeq = seq;
 
-            int decodedFrames = opus_decode_float(
-                decoder_, packet + 11, static_cast<opus_int32>(len - 11), pcm, kMaxFrameFrames, 0
-            );
-            if (decodedFrames > 0) {
-                rxPackets_.fetch_add(1, std::memory_order_relaxed);
-                speakerRing_.push(pcm, static_cast<size_t>(decodedFrames) * kChannels);
+            if (!initialized) continue;
+
+            // Drain in-order packets and apply real Opus In-Band FEC / PLC on missing gaps
+            while (true) {
+                ReorderSlot& cur = slots[nextSeq & (kReorderSlots - 1)];
+                if (cur.occupied && cur.seq == nextSeq) {
+                    decodeAndPush(cur, pcm);
+                    cur.occupied = false;
+                    ++nextSeq;
+                    waitStartMs = 0;
+                    continue;
+                }
+
+                const int32_t gapAhead = static_cast<int32_t>(highestSeq - nextSeq);
+                if (gapAhead <= 0) {
+                    waitStartMs = 0;
+                    break;
+                }
+
+                const int64_t now = nowMs();
+                if (waitStartMs == 0) {
+                    waitStartMs = now;
+                    break;
+                }
+                const int64_t maxWaitMs = (jitterMs_.load(std::memory_order_relaxed) <= 20) ? 12 : 20;
+                if ((now - waitStartMs) < maxWaitMs && gapAhead < 6) {
+                    break;
+                }
+
+                // Gap timed out -> attempt real Opus In-Band FEC using packet (nextSeq + 1)!
+                const ReorderSlot& nxt = slots[(nextSeq + 1) & (kReorderSlots - 1)];
+                bool recovered = false;
+                if (nxt.occupied && nxt.seq == (nextSeq + 1) && nxt.flags == kFlagOpus) {
+                    int fecFrames = opus_decode_float(
+                        decoder_,
+                        nxt.payload.data(),
+                        static_cast<opus_int32>(nxt.len),
+                        pcm,
+                        lastPacketFrames_,
+                        1 // decode_fec = 1 -> real in-band FEC!
+                    );
+                    if (fecFrames > 0) {
+                        speakerRing_.push(pcm, static_cast<size_t>(fecFrames) * kChannels);
+                        fecRecoveredPackets_.fetch_add(1, std::memory_order_relaxed);
+                        recovered = true;
+                    }
+                }
+                if (!recovered) {
+                    // Fallback to Opus PLC (smooth concealment rather than hard click/silence)
+                    int plcFrames = opus_decode_float(decoder_, nullptr, 0, pcm, lastPacketFrames_, 0);
+                    if (plcFrames > 0) {
+                        speakerRing_.push(pcm, static_cast<size_t>(plcFrames) * kChannels);
+                    }
+                    lostPackets_.fetch_add(1, std::memory_order_relaxed);
+                }
+
+                cur.occupied = false;
+                ++nextSeq;
+                waitStartMs = 0;
             }
         }
     }
 
-    std::shared_ptr<oboe::AudioStream> micStream_;
+    std::mutex streamMutex_;
     std::shared_ptr<oboe::AudioStream> speakerStream_;
-    OpusEncoder* encoder_ = nullptr;
+    std::unique_ptr<oboe::LatencyTuner> latencyTuner_;
     OpusDecoder* decoder_ = nullptr;
-    int micSockFd_ = -1;
+
+    int helloSockFd_ = -1;
     int speakerSockFd_ = -1;
     sockaddr_in destAddr_{};
     std::string targetIp_;
     bool hasValidTargetIp_ = false;
-    int micPort_ = 59150;
+    int controlPort_ = 59150;
     int speakerPort_ = 59151;
-    bool micEnabled_ = false;
-    bool speakerEnabled_ = false;
-    bool externalAudioTrack_ = false;
-    int micChannels_ = 2;
-    bool micIsInt16_ = false;
-    bool speakerIsInt16_ = false;
+    std::atomic<bool> speakerIsInt16_{false};
     int lastPacketFrames_ = kDefaultFrameFrames;
 
     std::atomic<bool> running_{false};
-    std::atomic<bool> micOpened_{false};
-    std::atomic<bool> speakerOpened_{false};
+    std::atomic<bool> streamActive_{false};
+    std::atomic<bool> reconnecting_{false};
+    std::atomic<bool> resetLatencyRequested_{false};
+    std::atomic<bool> restartStreamRequested_{false};
     std::atomic<bool> muted_{false};
     std::atomic<bool> externalOutputAllowed_{false};
-    std::atomic<int> preferredExternalDeviceId_{0};
+    std::atomic<int> preferredDeviceId_{0};
     std::atomic<int> volumePct_{100};
-    std::atomic<int> jitterMs_{30};
+    std::atomic<int> jitterMs_{25};
     std::atomic<int> levelX1000_{0};
-    std::atomic<int> rxPackets_{0};
-    std::atomic<int> txPackets_{0};
 
-    SpscRingBuffer<65536> micRing_;
+    std::atomic<int> rxPackets_{0};
+    std::atomic<int> lostPackets_{0};
+    std::atomic<int> fecRecoveredPackets_{0};
+    std::atomic<int> reorderedPackets_{0};
+    std::atomic<int> activeCodecCode_{0};
+    std::atomic<int> streamSampleRate_{0};
+    std::atomic<int> streamBurstFrames_{0};
+    std::atomic<int> streamBufferFrames_{0};
+    std::atomic<int> streamXRuns_{0};
+    std::atomic<int> streamApiCode_{0};
+    std::atomic<int> streamFormatCode_{0};
+
     SpscRingBuffer<65536> speakerRing_;
     std::thread helloThread_;
-    std::thread micThread_;
     std::thread speakerThread_;
 
     bool primed_ = false;

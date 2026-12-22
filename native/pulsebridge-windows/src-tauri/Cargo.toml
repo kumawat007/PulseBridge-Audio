@@ -1,7 +1,7 @@
 [package]
 name = "pulsebridge-desktop"
-version = "1.0.0"
-description = "PulseBridge real-time audio bridge for Windows"
+version = "2.0.0"
+description = "PulseBridge v2.0.0 — Pure PC to Bluetooth TWS HD+ Audio Bridge"
 edition = "2021"
 
 [lib]

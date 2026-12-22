@@ -5,73 +5,25 @@ static PulseOboeEngine gEngine;
 
 extern "C" {
 
+JNIEXPORT void JNICALL
+Java_com_pulsebridge_audio_NativeBridge_setDefaultStreamValues(
+    JNIEnv* /*env*/, jobject /*thiz*/, jint sampleRate, jint framesPerBurst
+) {
+    gEngine.setDefaultStreamValues(sampleRate, framesPerBurst);
+}
+
 JNIEXPORT jboolean JNICALL
-Java_com_pulsebridge_audio_NativeBridge_startEngineEx(
+Java_com_pulsebridge_audio_NativeBridge_startReceiver(
     JNIEnv* env,
     jobject /*thiz*/,
-    jboolean enableMic,
-    jboolean enableSpeaker,
     jstring pcIp,
-    jint micPort,
-    jint speakerPort,
-    jboolean externalAudioTrack
+    jint controlPort,
+    jint speakerPort
 ) {
     const char* rawIp = pcIp ? env->GetStringUTFChars(pcIp, nullptr) : nullptr;
     std::string ip = rawIp ? rawIp : "";
     if (rawIp) env->ReleaseStringUTFChars(pcIp, rawIp);
-    bool ok = gEngine.startEngineEx(
-        enableMic == JNI_TRUE,
-        enableSpeaker == JNI_TRUE,
-        ip,
-        micPort,
-        speakerPort,
-        externalAudioTrack == JNI_TRUE
-    );
-    return ok ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT void JNICALL
-Java_com_pulsebridge_audio_NativeBridge_setJitterBufferMs(JNIEnv* /*env*/, jobject /*thiz*/, jint ms) {
-    gEngine.setJitterBufferMs(ms);
-}
-
-JNIEXPORT jint JNICALL
-Java_com_pulsebridge_audio_NativeBridge_pullSpeakerPcm(
-    JNIEnv* env, jobject /*thiz*/, jfloatArray outBuffer, jint numFrames
-) {
-    if (!outBuffer || numFrames <= 0) return 0;
-    jfloat* ptr = env->GetFloatArrayElements(outBuffer, nullptr);
-    if (!ptr) return 0;
-    int written = gEngine.pullSpeakerPcm(ptr, numFrames);
-    env->ReleaseFloatArrayElements(outBuffer, ptr, 0);
-    return written;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_pulsebridge_audio_NativeBridge_startMicToPc(
-    JNIEnv* env, jobject /*thiz*/, jstring pcIp, jint port
-) {
-    const char* rawIp = env->GetStringUTFChars(pcIp, nullptr);
-    bool ok = gEngine.startMicToPc(rawIp ? rawIp : "127.0.0.1", port);
-    if (rawIp) env->ReleaseStringUTFChars(pcIp, rawIp);
-    return ok ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_pulsebridge_audio_NativeBridge_startPcToSpeaker(
-    JNIEnv* /*env*/, jobject /*thiz*/, jint port
-) {
-    return gEngine.startPcToSpeaker(port) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_pulsebridge_audio_NativeBridge_startDuplex(
-    JNIEnv* env, jobject /*thiz*/, jstring pcIp, jint micPort, jint speakerPort
-) {
-    const char* rawIp = env->GetStringUTFChars(pcIp, nullptr);
-    bool ok = gEngine.startDuplex(rawIp ? rawIp : "127.0.0.1", micPort, speakerPort);
-    if (rawIp) env->ReleaseStringUTFChars(pcIp, rawIp);
-    return ok ? JNI_TRUE : JNI_FALSE;
+    return gEngine.startReceiver(ip, controlPort, speakerPort) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
@@ -90,15 +42,25 @@ Java_com_pulsebridge_audio_NativeBridge_setVolume(JNIEnv* /*env*/, jobject /*thi
 }
 
 JNIEXPORT void JNICALL
+Java_com_pulsebridge_audio_NativeBridge_setJitterBufferMs(JNIEnv* /*env*/, jobject /*thiz*/, jint ms) {
+    gEngine.setJitterBufferMs(ms);
+}
+
+JNIEXPORT void JNICALL
 Java_com_pulsebridge_audio_NativeBridge_setExternalOutputAllowed(
     JNIEnv* /*env*/, jobject /*thiz*/, jboolean allowed, jint deviceId
 ) {
     gEngine.setExternalOutputAllowed(allowed == JNI_TRUE, deviceId);
 }
 
-JNIEXPORT jint JNICALL
-Java_com_pulsebridge_audio_NativeBridge_getLevelPercent(JNIEnv* /*env*/, jobject /*thiz*/) {
-    return gEngine.getLevelPercent();
+JNIEXPORT void JNICALL
+Java_com_pulsebridge_audio_NativeBridge_requestLatencyReset(JNIEnv* /*env*/, jobject /*thiz*/) {
+    gEngine.requestLatencyReset();
+}
+
+JNIEXPORT void JNICALL
+Java_com_pulsebridge_audio_NativeBridge_requestStreamRestart(JNIEnv* /*env*/, jobject /*thiz*/) {
+    gEngine.requestStreamRestart();
 }
 
 JNIEXPORT jboolean JNICALL
@@ -107,13 +69,13 @@ Java_com_pulsebridge_audio_NativeBridge_isRunning(JNIEnv* /*env*/, jobject /*thi
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_pulsebridge_audio_NativeBridge_isSpeakerActive(JNIEnv* /*env*/, jobject /*thiz*/) {
-    return gEngine.isSpeakerActive() ? JNI_TRUE : JNI_FALSE;
+Java_com_pulsebridge_audio_NativeBridge_isStreamActive(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.isStreamActive() ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_pulsebridge_audio_NativeBridge_isMicActive(JNIEnv* /*env*/, jobject /*thiz*/) {
-    return gEngine.isMicActive() ? JNI_TRUE : JNI_FALSE;
+JNIEXPORT jint JNICALL
+Java_com_pulsebridge_audio_NativeBridge_getLevelPercent(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.getLevelPercent();
 }
 
 JNIEXPORT jint JNICALL
@@ -122,8 +84,53 @@ Java_com_pulsebridge_audio_NativeBridge_getRxPackets(JNIEnv* /*env*/, jobject /*
 }
 
 JNIEXPORT jint JNICALL
-Java_com_pulsebridge_audio_NativeBridge_getTxPackets(JNIEnv* /*env*/, jobject /*thiz*/) {
-    return gEngine.getTxPackets();
+Java_com_pulsebridge_audio_NativeBridge_getLostPackets(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.getLostPackets();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pulsebridge_audio_NativeBridge_getFecRecoveredPackets(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.getFecRecoveredPackets();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pulsebridge_audio_NativeBridge_getReorderedPackets(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.getReorderedPackets();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pulsebridge_audio_NativeBridge_getActiveCodecCode(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.getActiveCodecCode();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pulsebridge_audio_NativeBridge_getStreamSampleRate(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.getStreamSampleRate();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pulsebridge_audio_NativeBridge_getStreamBurstFrames(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.getStreamBurstFrames();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pulsebridge_audio_NativeBridge_getStreamBufferFrames(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.getStreamBufferFrames();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pulsebridge_audio_NativeBridge_getStreamXRunCount(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.getStreamXRunCount();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pulsebridge_audio_NativeBridge_getStreamApiCode(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.getStreamApiCode();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pulsebridge_audio_NativeBridge_getStreamFormatCode(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.getStreamFormatCode();
 }
 
 } // extern "C"

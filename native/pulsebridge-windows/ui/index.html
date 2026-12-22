@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PulseBridge HD+</title>
+  <title>PulseBridge v2 HD+</title>
   <style>
     * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
     body { margin: 0; background: #f6f8fb; color: #0f172a; padding: 18px; display: flex; flex-direction: column; min-height: 100vh; }
@@ -36,15 +36,13 @@
   </style>
 </head>
 <body>
-  <h1>PulseBridge HD+</h1>
-  <p id="status">PC Audio → Phone Headphones / TWS / Bluetooth</p>
+  <h1>PulseBridge v2 HD+</h1>
+  <p id="status">Pure PC Audio → Phone Bluetooth TWS (No Shizuku · No Dev Mode)</p>
 
   <div class="card">
-    <label style="margin-bottom:6px;">Audio Mode</label>
-    <div class="seg" role="group" aria-label="Audio mode">
-      <button id="mode-speaker" class="active" onclick="setMode('speaker')">PC → Headphones</button>
-      <button id="mode-both" onclick="setMode('both')">Two-Way</button>
-      <button id="mode-mic" onclick="setMode('mic')">Phone Mic</button>
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+      <span style="font-size:11.5px; color:#065f46; background:#ecfdf5; border:1px solid #a7f3d0; padding:3px 9px; border-radius:999px; font-weight:600;">Pure HD+ Stereo A2DP · DSCP EF QoS</span>
+      <span style="font-size:11px; color:#64748b; font-weight:600;">v2.0</span>
     </div>
 
     <div class="ip-pill">
@@ -55,9 +53,10 @@
     <div style="margin-top:10px;">
       <label for="quality">Audio Quality Profile</label>
       <select id="quality" onchange="savePrefs()">
-        <option value="studio" selected>HD+ Studio (Opus 510 kbps · 10ms · Best for TWS/BT)</option>
-        <option value="low_latency">Ultra-Low Latency (Opus 384 kbps · 5ms · Wired/Gaming)</option>
-        <option value="stable">Balanced Wi-Fi (Opus 256 kbps · 20ms · Anti-Drop)</option>
+        <option value="studio" selected>HD+ Opus Studio (510 kbps Music · 10ms · Best for TWS)</option>
+        <option value="lossless">Lossless PCM16 (48kHz Stereo · 0ms Codec · 5GHz Wi-Fi)</option>
+        <option value="low_latency">Ultra-Low Opus (384 kbps · 5ms · Gaming / Video)</option>
+        <option value="stable">Balanced Wi-Fi (256 kbps · 20ms · Busy 2.4GHz)</option>
       </select>
     </div>
 
@@ -122,7 +121,6 @@
 
     function savePrefs() {
       try {
-        localStorage.setItem('pb_mode', mode);
         localStorage.setItem('pb_quality', document.getElementById('quality').value || 'studio');
         localStorage.setItem('pb_silence_pc', document.getElementById('silence-pc').checked ? '1' : '0');
         localStorage.setItem('pb_auto_start', document.getElementById('auto-start').checked ? '1' : '0');
@@ -133,10 +131,6 @@
 
     function restorePrefs() {
       try {
-        const savedMode = localStorage.getItem('pb_mode');
-        if (savedMode === 'speaker' || savedMode === 'both' || savedMode === 'mic') {
-          setMode(savedMode);
-        }
         const savedQuality = localStorage.getItem('pb_quality');
         if (savedQuality) document.getElementById('quality').value = savedQuality;
         const savedSilence = localStorage.getItem('pb_silence_pc');
@@ -154,18 +148,8 @@
     }
 
     function setMode(next) {
-      if (active) return;
-      mode = next;
-      for (const m of ['speaker', 'both', 'mic']) {
-        document.getElementById(`mode-${m}`).classList.toggle('active', m === next);
-      }
-      const labels = {
-        speaker: 'PC Audio → Phone Headphones / TWS / Bluetooth (HD+)',
-        both: 'Two-Way: PC Audio + Phone Mic simultaneously',
-        mic: 'Phone Mic → PC Virtual Microphone'
-      };
-      document.getElementById('status').textContent = labels[next];
-      savePrefs();
+      mode = 'speaker';
+      document.getElementById('status').textContent = 'Pure PC Audio → Phone Bluetooth TWS (No Shizuku · No Dev Mode)';
     }
 
     function copyPcIp() {

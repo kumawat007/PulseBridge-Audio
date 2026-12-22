@@ -132,9 +132,11 @@ jobs:
           prerelease: false
           generate_release_notes: false
           body: |
-            ## PulseBridge Audio ${{ github.ref_name }} — Windows (.exe) & Android (.apk)
+            ## PulseBridge Audio ${{ github.ref_name }} — Pure PC → Bluetooth TWS (Zero Shizuku · Zero Dev Mode)
 
-            Stream Windows PC audio to your Android phone's **Bluetooth TWS earbuds** or **3.5mm wired headphones** over Wi-Fi in crisp **48 kHz HD+ stereo** — no browser or web app needed.
+            Stream Windows PC audio to your Android phone's **Bluetooth TWS earbuds** or **headphones** over Wi-Fi in crisp **48 kHz HD+ stereo** — **no Shizuku, no Developer Mode, no mic permission, no web app**.
+
+            *(Looking for the older v1 Mic/Shizuku/SeparateAppSound version? Download [`v1.0.2`](https://github.com/kumawat007/PulseBridge-Audio/releases/tag/v1.0.2).)*
 
             ### Downloads
             - **`PulseBridge-Windows-Setup.exe`** — Windows 10/11 64-bit installer (auto Firewall rule)
@@ -142,15 +144,18 @@ jobs:
             - **`PulseBridge-Windows-Android.zip`** — All-in-one `.exe` + `.apk` + `SETUP-GUIDE.txt`
             - **`PulseBridge-Windows-Android.7z`** — Smallest download (LZMA2 `.7z`)
             - **`PulseBridge-Windows-Portable.zip`** — Windows no-install portable version
-            - **`SETUP-GUIDE.txt`** — Simple setup guide
+            - **`SETUP-GUIDE.txt`** — Quick setup guide
             - **`SHA256SUMS.txt`** — Verify file integrity (SHA-256)
 
-            ### Highlights
-            - Auto-recovery when Bluetooth TWS disconnects/reconnects or goes in the case briefly
-            - TWS touch Pause/Play controls without killing the background stream
-            - Independent PC Volume (0–200%), Windows Bridge Volume, and Phone Apps Volume (Shizuku)
-            - Infinix / XOS background survival (`MediaSession`, Unrestricted Battery card, `START_STICKY` restore)
-            - Soft-limiter & tight Wi-Fi lip-sync backlog trim
+            ### What's New in v2.0.0
+            - **Google Oboe 1.9.3 (`AAudio`, `Float32`):** Zero extra quantization into Android's mixer, `SpatializationBehavior::Never` for clean stereo imaging, `DefaultStreamValues` hardware-matched rate/burst, and dynamic **`LatencyTuner`** with live xRun/Buffer/FEC telemetry + `Re-Tune` button
+            - **Lossless PCM16 (`0ms` Codec Delay) + HD+ Opus Studio (`510 kbps`, Music, Complexity 10):** Full 20 kHz stereo bandwidth
+            - **32-Slot UDP Reorder Buffer + Real Opus In-Band FEC (`decode_fec = 1`) + DSCP EF (`0xB8`) Wi-Fi QoS:** Eliminates out-of-order Wi-Fi clicks and recovers dropped packets cleanly
+            - **Zero Shizuku · Zero Developer Mode · Zero Mic Permission:** Pure A2DP / LE Audio stereo playback, smaller cleaner APK, Play-Protect friendly
+            - **TWS Polish & Background Survival:** Auto-reconnect recovery, earbud touch Pause/Play (`MediaSession`), `START_STICKY` restore, soft-limiter up to `200%` boost, remote Windows TX volume
+
+            ### Honest Bluetooth Latency Note
+            PulseBridge Wi-Fi adds only ~15–25 ms. Real-world wireless delay depends on earbud codec (`LC3 ~40ms`, `aptX ~100ms`, `AAC ~150ms`, `SBC ~200ms`).
 
             ### Security & Verification
             100% local Wi-Fi only — no cloud, no accounts, no tracking. Verify downloads against `SHA256SUMS.txt`.

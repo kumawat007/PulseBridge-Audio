@@ -5,11 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
-import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioTrack
 import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -40,23 +36,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
-import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.net.Inet4Address
 import java.net.NetworkInterface
-import kotlin.math.PI
-import kotlin.math.sin
+import kotlin.math.abs
 
-data class BridgeLaunchConfig(
-    val mode: String,
+data class ReceiverConfig(
     val pcIp: String,
-    val engine: String,
     val jitterMs: Int,
     val audioFocus: Boolean,
-    val requireExternalOutput: Boolean,
-    val lockExternalOutput: Boolean,
-    val shizukuIsolate: Boolean,
-    val shizukuForceSpeaker: Boolean,
-    val outputTarget: String,
+    val requireExternal: Boolean,
+    val preferBluetooth: Boolean,
     val pcVolumePct: Int,
     val pcMuted: Boolean
 )
@@ -70,34 +59,25 @@ class MainActivity : ComponentActivity() {
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var deviceMonitor: AudioDeviceMonitor? = null
+
     private val batteryUnrestrictedState = mutableStateOf(true)
     private val pcVolumeState = mutableFloatStateOf(100f)
-    private val hwVolKeyTargetState = mutableStateOf("phone")
+    private val hwVolKeyTargetState = mutableStateOf("pc")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val startupPrefs = getSharedPreferences("pulsebridge_prefs", Context.MODE_PRIVATE)
-        pcVolumeState.floatValue = startupPrefs.getFloat("pc_volume_pct", 100f).coerceIn(0f, 200f)
-        hwVolKeyTargetState.value = startupPrefs.getString("hw_vol_key_target", "phone") ?: "phone"
-        batteryUnrestrictedState.value = isBatteryOptimizationIgnored()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            runCatching { HiddenApiBypass.addHiddenApiExemptions("L") }
-        }
 
-        val needed = mutableListOf<String>()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            needed += Manifest.permission.RECORD_AUDIO
-        }
+        val prefs = getSharedPreferences(AudioRelayService.PREFS_NAME, Context.MODE_PRIVATE)
+        pcVolumeState.floatValue = prefs.getFloat("pc_volume_pct", 100f).coerceIn(0f, 200f)
+        hwVolKeyTargetState.value = prefs.getString("hw_vol_key_target", "pc") ?: "pc"
+        batteryUnrestrictedState.value = isBatteryOptimizationIgnored()
+
+        // Only notification permission on Android 13+ (NO mic permission, NO Shizuku, NO Developer Mode!)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            needed += Manifest.permission.POST_NOTIFICATIONS
-        }
-        if (needed.isNotEmpty()) {
-            permissionLauncher.launch(needed.toTypedArray())
+            permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
         }
 
         deviceMonitor = AudioDeviceMonitor(this)
@@ -106,88 +86,54 @@ class MainActivity : ComponentActivity() {
             var extStatus by remember {
                 mutableStateOf(deviceMonitor?.evaluate() ?: ExternalAudioStatus(false, null, 0))
             }
-            var shizukuState by remember {
-                mutableStateOf(ShizukuAudioRouter.refreshStatus())
-            }
 
             DisposableEffect(Unit) {
                 deviceMonitor?.onStatusChanged = { status ->
                     runOnUiThread { extStatus = status }
                 }
                 deviceMonitor?.start()
-                ShizukuAudioRouter.setStateListener(this@MainActivity) { next ->
-                    runOnUiThread { shizukuState = next }
-                }
                 onDispose {
-                    ShizukuAudioRouter.setStateListener(null, null)
                     deviceMonitor?.stop()
                 }
             }
 
-            PulseBridgeSimpleScreen(
+            PulseBridgeV2Screen(
                 phoneIp = getLocalIpv4Address(),
                 externalStatus = extStatus,
-                shizukuState = shizukuState,
                 isBatteryUnrestricted = batteryUnrestrictedState.value,
                 pcVolumePct = pcVolumeState.floatValue,
-                onPcVolumeChange = { nextVol ->
-                    val clamped = nextVol.coerceIn(0f, 200f)
+                onPcVolumeChange = { next ->
+                    val clamped = next.coerceIn(0f, 200f)
                     pcVolumeState.floatValue = clamped
                     NativeBridge.setVolume(clamped.toInt())
                 },
                 hwVolKeyTarget = hwVolKeyTargetState.value,
-                onHwVolKeyTargetChange = { nextTarget ->
-                    hwVolKeyTargetState.value = nextTarget
-                    getSharedPreferences("pulsebridge_prefs", Context.MODE_PRIVATE)
+                onHwVolKeyTargetChange = { target ->
+                    hwVolKeyTargetState.value = target
+                    getSharedPreferences(AudioRelayService.PREFS_NAME, Context.MODE_PRIVATE)
                         .edit()
-                        .putString("hw_vol_key_target", nextTarget)
+                        .putString("hw_vol_key_target", target)
                         .apply()
                 },
-                onSetOtherAppsVolume = { pct ->
-                    ShizukuAudioRouter.setOtherAppsVolume(this@MainActivity, pct)
-                },
                 onRequestUnrestrictedBattery = { requestUnrestrictedBatteryOptimization() },
-                onRefreshShizuku = {
-                    val s = ShizukuAudioRouter.refreshStatus()
-                    if (s.shizukuRunning && !s.permissionGranted) {
-                        ShizukuAudioRouter.requestPermission()
-                    }
-                    ShizukuAudioRouter.refreshStatus()
-                },
-                onTestShizukuIsolation = { forceMtk ->
-                    ShizukuAudioRouter.applySpeakerIsolation(this@MainActivity, forceMediaSpeaker = forceMtk)
-                },
-                onClearShizukuLocks = {
-                    ShizukuAudioRouter.clearSpeakerIsolation(this@MainActivity)
-                    ShizukuAudioRouter.clearOtherAppsVolume(this@MainActivity)
-                },
-                onTestMediaProbeTone = { onDone ->
-                    playSystemMediaProbeTone(onDone)
-                },
                 onDiscover = { onFound -> startNsdDiscovery(onFound) },
                 onStartAudio = { cfg ->
                     val intent = Intent(this, AudioRelayService::class.java).apply {
                         action = AudioRelayService.ACTION_START
-                        putExtra(AudioRelayService.EXTRA_MODE, cfg.mode)
                         putExtra(AudioRelayService.EXTRA_PC_IP, cfg.pcIp)
-                        putExtra(AudioRelayService.EXTRA_ENGINE, cfg.engine)
                         putExtra(AudioRelayService.EXTRA_JITTER_MS, cfg.jitterMs)
                         putExtra(AudioRelayService.EXTRA_AUDIO_FOCUS, cfg.audioFocus)
-                        putExtra(AudioRelayService.EXTRA_REQUIRE_EXTERNAL, cfg.requireExternalOutput)
-                        putExtra(AudioRelayService.EXTRA_LOCK_EXTERNAL_OUTPUT, cfg.lockExternalOutput)
-                        putExtra(AudioRelayService.EXTRA_SHIZUKU_ISOLATE, cfg.shizukuIsolate)
-                        putExtra(AudioRelayService.EXTRA_SHIZUKU_FORCE_SPEAKER, cfg.shizukuForceSpeaker)
-                        putExtra(AudioRelayService.EXTRA_OUTPUT_TARGET, cfg.outputTarget)
+                        putExtra(AudioRelayService.EXTRA_REQUIRE_EXTERNAL, cfg.requireExternal)
+                        putExtra(AudioRelayService.EXTRA_PREFER_BT, cfg.preferBluetooth)
                         putExtra(AudioRelayService.EXTRA_PC_VOLUME_PCT, cfg.pcVolumePct)
                         putExtra(AudioRelayService.EXTRA_PC_MUTED, cfg.pcMuted)
                     }
                     startForegroundService(intent)
                 },
                 onStopAudio = {
-                    val intent = Intent(this, AudioRelayService::class.java).apply {
+                    startService(Intent(this, AudioRelayService::class.java).apply {
                         action = AudioRelayService.ACTION_STOP
-                    }
-                    startService(intent)
+                    })
                 }
             )
         }
@@ -219,7 +165,7 @@ class MainActivity : ComponentActivity() {
         runCatching {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             if (multicastLock == null) {
-                multicastLock = wm.createMulticastLock("PulseBridge::MdnsDiscovery").apply {
+                multicastLock = wm.createMulticastLock("PulseBridgeV2::Mdns").apply {
                     setReferenceCounted(false)
                     acquire()
                 }
@@ -247,52 +193,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun playSystemMediaProbeTone(onResult: (String) -> Unit) {
-        Thread {
-            val res = runCatching {
-                val sr = 48000
-                val frames = sr / 3 // ~0.33s tone on OS default media route (same path YouTube uses)
-                val samples = ShortArray(frames * 2)
-                for (i in 0 until frames) {
-                    val env = if (i < 600) i / 600f else if (i > frames - 1200) (frames - i) / 1200f else 1f
-                    val v = (sin(2.0 * PI * 528.0 * i / sr) * 7000.0 * env).toInt().toShort()
-                    samples[i * 2] = v
-                    samples[i * 2 + 1] = v
-                }
-                val track = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setSampleRate(sr)
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(samples.size * 2)
-                    .setTransferMode(AudioTrack.MODE_STATIC)
-                    .build()
-                track.write(samples, 0, samples.size)
-                track.play()
-                Thread.sleep(380)
-                val dev = track.routedDevice
-                val label = when {
-                    dev == null -> "Unknown output"
-                    dev.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Phone Speaker (Speaker Works)"
-                    else -> "${dev.productName ?: "External"} (Type #${dev.type})"
-                }
-                track.stop()
-                track.release()
-                "Beep played on: $label"
-            }.getOrElse { "Beep error: ${it.message}" }
-            runOnUiThread { onResult(res) }
-        }.start()
-    }
-
     private fun isBatteryOptimizationIgnored(): Boolean {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
         return pm.isIgnoringBatteryOptimizations(packageName)
@@ -303,30 +203,15 @@ class MainActivity : ComponentActivity() {
         val direct = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
             data = Uri.parse("package:$packageName")
         }
-        val started = runCatching {
-            startActivity(direct)
-            true
-        }.getOrDefault(false)
-        if (!started) {
-            val fallback = runCatching {
-                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                true
-            }.getOrDefault(false)
-            if (!fallback) {
+        if (!runCatching { startActivity(direct); true }.getOrDefault(false)) {
+            if (!runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); true }.getOrDefault(false)) {
                 runCatching {
-                    startActivity(
-                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                            data = Uri.parse("package:$packageName")
-                        }
-                    )
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:$packageName")
+                    })
                 }
             }
         }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        batteryUnrestrictedState.value = isBatteryOptimizationIgnored()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -338,7 +223,7 @@ class MainActivity : ComponentActivity() {
                 val next = (pcVolumeState.floatValue + delta).coerceIn(0f, 200f)
                 pcVolumeState.floatValue = next
                 NativeBridge.setVolume(next.toInt())
-                getSharedPreferences("pulsebridge_prefs", Context.MODE_PRIVATE)
+                getSharedPreferences(AudioRelayService.PREFS_NAME, Context.MODE_PRIVATE)
                     .edit()
                     .putFloat("pc_volume_pct", next)
                     .apply()
@@ -348,36 +233,32 @@ class MainActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    override fun onResume() {
+        super.onResume()
+        batteryUnrestrictedState.value = isBatteryOptimizationIgnored()
+    }
+
     override fun onDestroy() {
         discoveryListener?.let { runCatching { nsdManager?.stopServiceDiscovery(it) } }
         runCatching {
             if (multicastLock?.isHeld == true) multicastLock?.release()
-        }
-        if (!AudioRelayService.isServiceRunning) {
-            ShizukuAudioRouter.unbindIfNeeded()
         }
         super.onDestroy()
     }
 }
 
 @Composable
-fun PulseBridgeSimpleScreen(
+fun PulseBridgeV2Screen(
     phoneIp: String,
     externalStatus: ExternalAudioStatus,
-    shizukuState: ShizukuUiState,
     isBatteryUnrestricted: Boolean,
     pcVolumePct: Float,
     onPcVolumeChange: (Float) -> Unit,
     hwVolKeyTarget: String,
     onHwVolKeyTargetChange: (String) -> Unit,
-    onSetOtherAppsVolume: (Int) -> Unit,
     onRequestUnrestrictedBattery: () -> Unit,
-    onRefreshShizuku: () -> ShizukuUiState,
-    onTestShizukuIsolation: (Boolean) -> Unit,
-    onClearShizukuLocks: () -> Unit,
-    onTestMediaProbeTone: ((String) -> Unit) -> Unit,
     onDiscover: ((String, String) -> Unit) -> Unit,
-    onStartAudio: (BridgeLaunchConfig) -> Unit,
+    onStartAudio: (ReceiverConfig) -> Unit,
     onStopAudio: () -> Unit
 ) {
     val bgCanvas = Color(0xFFF6F8FB)
@@ -388,76 +269,51 @@ fun PulseBridgeSimpleScreen(
     val accentGreen = Color(0xFF059669)
 
     val ctx = LocalContext.current
-    val prefs = remember { ctx.getSharedPreferences("pulsebridge_prefs", Context.MODE_PRIVATE) }
-
-    var mode by remember { mutableStateOf(prefs.getString("mode", "speaker") ?: "speaker") }
-    var engine by remember { mutableStateOf(prefs.getString("engine", "audiotrack") ?: "audiotrack") }
-    var jitterMs by remember { mutableIntStateOf(prefs.getInt("jitter_ms", 30)) }
-    var audioFocus by remember { mutableStateOf(prefs.getBoolean("audio_focus", false)) }
-    var requireExternal by remember { mutableStateOf(prefs.getBoolean("require_external", true)) }
-    var lockExternalOutput by remember { mutableStateOf(prefs.getBoolean("lock_external_output", true)) }
-    var outputTarget by remember { mutableStateOf(prefs.getString("output_target", "auto") ?: "auto") }
-    var userTouchedShizuku by remember { mutableStateOf(prefs.getBoolean("user_touched_shizuku", false)) }
-    var shizukuIsolate by remember {
-        mutableStateOf(
-            if (prefs.contains("shizuku_isolate")) {
-                prefs.getBoolean("shizuku_isolate", false) && outputTarget != "aux"
-            } else {
-                shizukuState.shizukuRunning && externalStatus.hasBluetooth && outputTarget != "aux"
-            }
-        )
-    }
-    var shizukuForceSpeaker by remember { mutableStateOf(prefs.getBoolean("shizuku_force_speaker", false)) }
-    var beepResult by remember { mutableStateOf<String?>(null) }
-    var routedLabel by remember { mutableStateOf(AudioRelayService.activeRoutedDeviceLabel) }
-
-    LaunchedEffect(shizukuState.shizukuRunning, shizukuState.permissionGranted, externalStatus.hasBluetooth, outputTarget) {
-        if (!userTouchedShizuku) {
-            shizukuIsolate = shizukuState.shizukuRunning && externalStatus.hasBluetooth && outputTarget != "aux"
-        }
-    }
-
-    var pcIp by remember { mutableStateOf(prefs.getString("pc_ip", "") ?: "") }
+    val prefs = remember { ctx.getSharedPreferences(AudioRelayService.PREFS_NAME, Context.MODE_PRIVATE) }
     val audioMgr = remember { ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val sysMaxVol = remember { audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
+
+    var pcIp by remember { mutableStateOf(prefs.getString("pc_ip", "") ?: "") }
+    var jitterMs by remember { mutableIntStateOf(prefs.getInt("jitter_ms", 25)) }
+    var audioFocus by remember { mutableStateOf(prefs.getBoolean("audio_focus", true)) }
+    var requireExternal by remember { mutableStateOf(prefs.getBoolean("require_external", true)) }
+    var preferBluetooth by remember { mutableStateOf(prefs.getBoolean("prefer_bt", true)) }
+    var winRemoteVolume by remember { mutableFloatStateOf(prefs.getFloat("win_remote_volume_pct", 100f).coerceIn(0f, 150f)) }
+    var lastSentWinVol by remember { mutableIntStateOf(winRemoteVolume.toInt()) }
     var sysMediaPct by remember {
         mutableFloatStateOf((audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC) * 100f / sysMaxVol).coerceIn(0f, 100f))
     }
     var draggingSysVol by remember { mutableStateOf(false) }
-    var phoneAppsVolume by remember { mutableFloatStateOf(shizukuState.otherAppsVolumePct.toFloat()) }
-    var lastSentAppsVol by remember { mutableIntStateOf(phoneAppsVolume.toInt()) }
-    var winRemoteVolume by remember { mutableFloatStateOf(prefs.getFloat("win_remote_volume_pct", 100f).coerceIn(0f, 150f)) }
-    var lastSentWinVol by remember { mutableIntStateOf(winRemoteVolume.toInt()) }
 
-    LaunchedEffect(
-        mode, engine, jitterMs, audioFocus, requireExternal,
-        lockExternalOutput, outputTarget, shizukuIsolate, userTouchedShizuku,
-        shizukuForceSpeaker, pcIp, pcVolumePct, winRemoteVolume
-    ) {
+    var foundPcName by remember { mutableStateOf<String?>(null) }
+    var foundPcIp by remember { mutableStateOf<String?>(null) }
+    var isConnected by remember { mutableStateOf(NativeBridge.isRunning()) }
+    var isMuted by remember { mutableStateOf(AudioRelayService.isMutedState) }
+    var levelPct by remember { mutableIntStateOf(0) }
+    var rxPackets by remember { mutableIntStateOf(0) }
+    var lostPackets by remember { mutableIntStateOf(0) }
+    var fecRecovered by remember { mutableIntStateOf(0) }
+    var reorderedPackets by remember { mutableIntStateOf(0) }
+    var codecLabel by remember { mutableStateOf("Waiting") }
+    var apiLabel by remember { mutableStateOf("AAudio") }
+    var formatLabel by remember { mutableStateOf("Float32") }
+    var streamSr by remember { mutableIntStateOf(48000) }
+    var bufferMs by remember { mutableIntStateOf(0) }
+    var xRunCount by remember { mutableIntStateOf(0) }
+    var routedLabel by remember { mutableStateOf(AudioRelayService.activeRoutedDeviceLabel) }
+    var validationError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(pcIp, jitterMs, audioFocus, requireExternal, preferBluetooth, pcVolumePct, winRemoteVolume) {
         prefs.edit()
-            .putString("mode", mode)
-            .putString("engine", engine)
+            .putString("pc_ip", pcIp)
             .putInt("jitter_ms", jitterMs)
             .putBoolean("audio_focus", audioFocus)
             .putBoolean("require_external", requireExternal)
-            .putBoolean("lock_external_output", lockExternalOutput)
-            .putString("output_target", outputTarget)
-            .putBoolean("shizuku_isolate", shizukuIsolate)
-            .putBoolean("user_touched_shizuku", userTouchedShizuku)
-            .putBoolean("shizuku_force_speaker", shizukuForceSpeaker)
-            .putString("pc_ip", pcIp)
+            .putBoolean("prefer_bt", preferBluetooth)
             .putFloat("pc_volume_pct", pcVolumePct)
             .putFloat("win_remote_volume_pct", winRemoteVolume)
             .apply()
     }
-    var foundPcName by remember { mutableStateOf<String?>(null) }
-    var foundPcIp by remember { mutableStateOf<String?>(null) }
-    var isConnected by remember { mutableStateOf(NativeBridge.isRunning()) }
-    var isMuted by remember { mutableStateOf(false) }
-    var levelPct by remember { mutableIntStateOf(0) }
-    var rxPackets by remember { mutableIntStateOf(0) }
-    var txPackets by remember { mutableIntStateOf(0) }
-    var validationError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         onDiscover { name, ip ->
@@ -468,17 +324,28 @@ fun PulseBridgeSimpleScreen(
         while (true) {
             val running = NativeBridge.isRunning()
             isConnected = running || AudioRelayService.isServiceRunning
-            if (isConnected) {
-                isMuted = AudioRelayService.isMutedState
-            }
+            if (isConnected) isMuted = AudioRelayService.isMutedState
             levelPct = if (running) NativeBridge.getLevelPercent() else 0
             rxPackets = if (running) NativeBridge.getRxPackets() else 0
-            txPackets = if (running) NativeBridge.getTxPackets() else 0
+            lostPackets = if (running) NativeBridge.getLostPackets() else 0
+            fecRecovered = if (running) NativeBridge.getFecRecoveredPackets() else 0
+            reorderedPackets = if (running) NativeBridge.getReorderedPackets() else 0
+            codecLabel = when (if (running) NativeBridge.getActiveCodecCode() else 0) {
+                1 -> "Opus HD+"
+                2 -> "Lossless PCM16"
+                else -> "Waiting"
+            }
+            apiLabel = if (running && NativeBridge.getStreamApiCode() == 2) "OpenSL ES" else "AAudio"
+            formatLabel = if (running && NativeBridge.getStreamFormatCode() == 2) "PCM16" else "Float32"
+            streamSr = if (running) NativeBridge.getStreamSampleRate().takeIf { it > 0 } ?: 48000 else 48000
+            val bufFrames = if (running) NativeBridge.getStreamBufferFrames() else 0
+            bufferMs = if (bufFrames > 0 && streamSr > 0) (bufFrames * 1000) / streamSr else 0
+            xRunCount = if (running) NativeBridge.getStreamXRunCount() else 0
             routedLabel = AudioRelayService.activeRoutedDeviceLabel
             if (!draggingSysVol) {
                 sysMediaPct = (audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC) * 100f / sysMaxVol).coerceIn(0f, 100f)
             }
-            delay(150)
+            delay(180)
         }
     }
 
@@ -495,168 +362,82 @@ fun PulseBridgeSimpleScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("PulseBridge HD+", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = textPrimary)
-            Text(
-                text = when {
-                    isConnected -> "Connected · Streaming HD+ Audio"
-                    !externalStatus.isConnected && requireExternal -> "Connect Headphones / TWS / AUX to hear PC audio"
-                    else -> "PC Audio → Headphones / TWS / Bluetooth"
-                },
-                fontSize = 13.sp,
-                color = when {
-                    isConnected -> accentGreen
-                    !externalStatus.isConnected && requireExternal -> Color(0xFFB45309)
-                    else -> textSecondary
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("PulseBridge v2 HD+", fontSize = 23.sp, fontWeight = FontWeight.Bold, color = textPrimary)
+                    Text(
+                        text = if (isConnected) "Live · $routedLabel" else "PC Audio → Bluetooth TWS (No Shizuku · No Dev Mode)",
+                        fontSize = 12.sp,
+                        color = if (isConnected) accentGreen else textSecondary
+                    )
                 }
-            )
-
-            // Mode Picker (PC->Headphones HD+ prevents Bluetooth A2DP from dropping to mono SCO!)
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(
-                    "speaker" to "PC Audio (HD+)",
-                    "both" to "Two-Way",
-                    "mic" to "Mic Only"
-                ).forEach { (key, label) ->
-                    val selected = mode == key
-                    Surface(
-                        color = if (selected) Color(0xFF0F172A) else Color.White,
-                        border = cardBorder,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable(enabled = !isConnected) { mode = key }
-                    ) {
-                        Box(
-                            modifier = Modifier.padding(vertical = 9.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = label,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (selected) Color.White else textSecondary
-                            )
-                        }
-                    }
+                Surface(
+                    color = Color(0xFFECFDF5),
+                    border = BorderStroke(1.dp, Color(0xFFA7F3D0)),
+                    shape = RoundedCornerShape(999.dp)
+                ) {
+                    Text(
+                        text = "v2.0",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF065F46),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                    )
                 }
             }
 
+            // Connected TWS / Bluetooth Output Card
             Surface(
-                color = Color(0xFFF0F9FF),
-                border = BorderStroke(1.dp, Color(0xFFBAE6FD)),
-                shape = RoundedCornerShape(12.dp),
+                color = if (externalStatus.hasBluetooth) Color(0xFFECFDF5) else if (externalStatus.isConnected) Color(0xFFF0F9FF) else Color(0xFFFFFBEB),
+                border = BorderStroke(
+                    1.dp,
+                    if (externalStatus.hasBluetooth) Color(0xFFA7F3D0) else if (externalStatus.isConnected) Color(0xFFBAE6FD) else Color(0xFFFDE68A)
+                ),
+                shape = RoundedCornerShape(13.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(11.dp)) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(
-                        text = "Phone Wi-Fi IP: $phoneIp",
-                        fontSize = 13.sp,
+                        text = when {
+                            externalStatus.hasBluetooth -> "Bluetooth TWS Ready: ${externalStatus.bluetoothLabel}"
+                            externalStatus.isConnected -> "Headset Ready: ${externalStatus.deviceLabel}"
+                            !requireExternal -> "Speaker Guard Off · Playing on Phone Speaker"
+                            else -> "Connect Bluetooth TWS or Headphones"
+                        },
+                        fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = Color(0xFF0369A1)
+                        color = when {
+                            externalStatus.hasBluetooth -> Color(0xFF065F46)
+                            externalStatus.isConnected -> Color(0xFF0369A1)
+                            else -> Color(0xFF92400E)
+                        }
                     )
                     Text(
-                        text = "Auto-paired to Windows PC when you tap Connect & Start",
-                        fontSize = 11.sp,
+                        text = "Phone Wi-Fi IP: $phoneIp · Pure A2DP / LE Audio (Mic Off)",
+                        fontSize = 10.5.sp,
                         color = textSecondary
                     )
                 }
             }
 
-            Surface(
-                color = if (externalStatus.isConnected || !requireExternal) Color(0xFFECFDF5) else Color(0xFFFFFBEB),
-                border = BorderStroke(
-                    1.dp,
-                    if (externalStatus.isConnected || !requireExternal) Color(0xFFA7F3D0) else Color(0xFFFDE68A)
-                ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(
-                        text = when {
-                            externalStatus.isConnected -> "Headset Ready: ${externalStatus.deviceLabel}"
-                            !requireExternal -> "Speaker Guard Off · Playing on current system/Shizuku output"
-                            else -> "Phone speaker muted · Plug in 3.5mm AUX or connect Bluetooth/TWS"
-                        },
-                        color = if (externalStatus.isConnected || !requireExternal) Color(0xFF065F46) else Color(0xFF92400E),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        text = "3.5mm AUX: ${externalStatus.wiredAuxLabel ?: "Not connected"} · BT/TWS: ${externalStatus.bluetoothLabel ?: "Not connected"}",
-                        color = textSecondary,
-                        fontSize = 10.5.sp
-                    )
-                }
-            }
-
-            // Explicit Output Device Selector: Auto / 3.5mm AUX / Bluetooth TWS / Dual AUX+BT
-            Surface(
-                color = Color.White,
-                border = cardBorder,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("PC Output Destination (On Phone)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = textPrimary)
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        listOf(
-                            "auto" to "Auto",
-                            "aux" to "3.5mm AUX",
-                            "bt" to "BT / TWS",
-                            "dual" to "Dual AUX+BT"
-                        ).forEach { (key, label) ->
-                            val selected = outputTarget == key
-                            Surface(
-                                color = if (selected) Color(0xFFE0F2FE) else Color(0xFFF8FAFC),
-                                border = BorderStroke(1.dp, if (selected) accentBlue else Color(0xFFE2E8F0)),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable(enabled = !isConnected) {
-                                        outputTarget = key
-                                        if (key != "auto") lockExternalOutput = true
-                                        if (key == "aux") {
-                                            shizukuIsolate = false
-                                            shizukuForceSpeaker = false
-                                            onClearShizukuLocks()
-                                        }
-                                    }
-                            ) {
-                                Box(modifier = Modifier.padding(vertical = 7.dp, horizontal = 2.dp), contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = label,
-                                        fontSize = 10.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) Color(0xFF0369A1) else textSecondary
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    if (outputTarget == "dual") {
-                        Text(
-                            text = "Dual tries BT + 3.5mm AUX together via Shizuku combined routing & dual AudioTracks (depends on phone HAL support).",
-                            fontSize = 10.sp,
-                            color = textSecondary
-                        )
-                    }
-                }
-            }
-
+            // PC Connection + Live Oboe Telemetry Card
             Surface(
                 color = Color.White,
                 border = cardBorder,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (foundPcName != null && foundPcIp != null) {
                         Text(
                             text = "Tap to use PC: $foundPcName ($foundPcIp)",
                             color = accentBlue,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.clickable {
                                 pcIp = foundPcIp ?: ""
                                 validationError = null
@@ -677,7 +458,7 @@ fun PulseBridgeSimpleScreen(
                     )
 
                     if (validationError != null) {
-                        Text(text = validationError!!, color = Color(0xFFB91C1C), fontSize = 12.sp)
+                        Text(text = validationError!!, color = Color(0xFFB91C1C), fontSize = 11.5.sp)
                     }
 
                     LinearProgressIndicator(
@@ -687,14 +468,88 @@ fun PulseBridgeSimpleScreen(
                         trackColor = Color(0xFFE2E8F0)
                     )
 
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("PC audio rx: $rxPackets pkts", fontSize = 11.sp, color = textSecondary)
-                        Text("Mic tx: $txPackets pkts", fontSize = 11.sp, color = textSecondary)
+                    if (isConnected) {
+                        Surface(
+                            color = Color(0xFFF8FAFC),
+                            border = cardBorder,
+                            shape = RoundedCornerShape(9.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(9.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "$apiLabel · $formatLabel · ${streamSr / 1000}kHz · $codecLabel",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = textPrimary
+                                    )
+                                    Text(
+                                        text = "Re-Tune",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = accentBlue,
+                                        modifier = Modifier.clickable { NativeBridge.requestLatencyReset() }
+                                    )
+                                }
+                                Text(
+                                    text = "Buf: ${bufferMs}ms · xRuns: $xRunCount · RX: $rxPackets · FEC: $fecRecovered · Reorder: $reorderedPackets · Lost: $lostPackets",
+                                    fontSize = 10.sp,
+                                    color = textSecondary
+                                )
+                            }
+                        }
                     }
                 }
             }
 
-            // Dual Independent PC + Phone Volume Mixer Card
+            // Latency / Stability Presets
+            Surface(
+                color = Color.White,
+                border = cardBorder,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Realtime Latency Preset (Oboe Auto-Tuned)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = textPrimary)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            15 to "15ms\nUltra-Low",
+                            25 to "25ms\nHD+ TWS",
+                            45 to "45ms\nStable Wi-Fi"
+                        ).forEach { (ms, label) ->
+                            val selected = jitterMs == ms
+                            Surface(
+                                color = if (selected) Color(0xFFECFDF5) else Color(0xFFF8FAFC),
+                                border = BorderStroke(1.dp, if (selected) accentGreen else Color(0xFFE2E8F0)),
+                                shape = RoundedCornerShape(9.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable {
+                                        jitterMs = ms
+                                        NativeBridge.setJitterBufferMs(ms)
+                                        NativeBridge.requestLatencyReset()
+                                    }
+                            ) {
+                                Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) Color(0xFF065F46) else textSecondary,
+                                        lineHeight = 14.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Volume Controls Card
             Surface(
                 color = Color.White,
                 border = cardBorder,
@@ -707,7 +562,7 @@ fun PulseBridgeSimpleScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("PC & Phone Volume Mixer", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = textPrimary)
+                        Text("Volume Controls", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = textPrimary)
                         Surface(
                             color = if (isMuted) Color(0xFFFEE2E2) else Color(0xFFF1F5F9),
                             border = BorderStroke(1.dp, if (isMuted) Color(0xFFFCA5A5) else Color(0xFFCBD5E1)),
@@ -733,10 +588,9 @@ fun PulseBridgeSimpleScreen(
                         }
                     }
 
-                    // 1. Independent PC Audio Volume (0% - 200%)
                     Column {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("PC Audio Volume (Headphones)", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = textPrimary)
+                            Text("PC Audio Volume (Soft-Limited Boost)", fontSize = 11.5.sp, color = textPrimary)
                             Text("${pcVolumePct.toInt()}%", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = accentGreen)
                         }
                         Slider(
@@ -747,73 +601,12 @@ fun PulseBridgeSimpleScreen(
                         )
                     }
 
-                    // 2. Independent Phone Apps Volume (Shizuku PlayerProxy: YouTube / Reels / Other Apps)
-                    Column {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Phone Apps Vol (YouTube/Reels)", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = textPrimary)
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Surface(
-                                    color = if (phoneAppsVolume <= 1f) Color(0xFFFEF3C7) else Color(0xFFF8FAFC),
-                                    border = cardBorder,
-                                    shape = RoundedCornerShape(6.dp),
-                                    modifier = Modifier.clickable {
-                                        val next = if (phoneAppsVolume <= 1f) 100f else 0f
-                                        phoneAppsVolume = next
-                                        lastSentAppsVol = next.toInt()
-                                        onSetOtherAppsVolume(next.toInt())
-                                    }
-                                ) {
-                                    Text(
-                                        text = if (phoneAppsVolume <= 1f) "Unmute Apps" else "Mute Apps",
-                                        fontSize = 10.sp,
-                                        color = textPrimary,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                    )
-                                }
-                                Text("${phoneAppsVolume.toInt()}%", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = accentBlue)
-                            }
-                        }
-                        Slider(
-                            value = phoneAppsVolume,
-                            onValueChange = { next ->
-                                phoneAppsVolume = next
-                                val nextInt = next.toInt()
-                                if (kotlin.math.abs(nextInt - lastSentAppsVol) >= 4) {
-                                    lastSentAppsVol = nextInt
-                                    onSetOtherAppsVolume(nextInt)
-                                }
-                            },
-                            onValueChangeFinished = {
-                                val fin = phoneAppsVolume.toInt()
-                                lastSentAppsVol = fin
-                                onSetOtherAppsVolume(fin)
-                            },
-                            valueRange = 0f..100f,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Text(
-                            text = if (shizukuState.shizukuRunning && shizukuState.permissionGranted) {
-                                "Shizuku: ${shizukuState.otherAppsVolStatus}"
-                            } else {
-                                "Requires Shizuku running to mute/scale YouTube independently (especially useful on 3.5mm AUX)"
-                            },
-                            fontSize = 10.sp,
-                            color = textSecondary
-                        )
-                    }
-
-                    // 3. Remote Windows PC Bridge TX Volume (over UDP FLAG_CONTROL)
                     Column {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Windows PC Bridge Vol (Remote)", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = textPrimary)
+                            Text("Windows PC Bridge Vol (Remote)", fontSize = 11.5.sp, color = textPrimary)
                             Text(
                                 text = if (pcIp.isNotBlank()) "${winRemoteVolume.toInt()}%" else "Enter PC IP",
                                 fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
                                 color = textSecondary
                             )
                         }
@@ -823,7 +616,7 @@ fun PulseBridgeSimpleScreen(
                             onValueChange = { next ->
                                 winRemoteVolume = next
                                 val v = next.toInt()
-                                if (kotlin.math.abs(v - lastSentWinVol) >= 3) {
+                                if (abs(v - lastSentWinVol) >= 3) {
                                     lastSentWinVol = v
                                     AudioRelayService.sendRemoteControl(pcIp, 59150, AudioRelayService.CMD_WIN_BRIDGE_VOL, v)
                                 }
@@ -838,10 +631,9 @@ fun PulseBridgeSimpleScreen(
                         )
                     }
 
-                    // 4. Phone System Media Volume (STREAM_MUSIC) + Physical Vol Key Mode
                     Column {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Phone System Media (Master)", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = textPrimary)
+                            Text("Phone Bluetooth / Media Volume", fontSize = 11.5.sp, color = textPrimary)
                             Text("${sysMediaPct.toInt()}%", fontSize = 11.5.sp, color = textSecondary)
                         }
                         Slider(
@@ -863,7 +655,7 @@ fun PulseBridgeSimpleScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Vol Buttons Control:", fontSize = 10.5.sp, color = textSecondary)
+                        Text("Vol Buttons:", fontSize = 10.5.sp, color = textSecondary)
                         listOf("pc" to "PC Audio", "phone" to "Phone Media").forEach { (key, label) ->
                             val selected = hwVolKeyTarget == key
                             Surface(
@@ -888,270 +680,51 @@ fun PulseBridgeSimpleScreen(
                 }
             }
 
-            // Audio Engine & Shizuku Separate App Sound Settings
+            // TWS Safety Switches
             Surface(
                 color = Color.White,
                 border = cardBorder,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("HD+ Output & Shizuku Routing", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = textPrimary)
-
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(
-                            "audiotrack" to "HD+ AudioTrack (Shizuku/TWS)",
-                            "oboe" to "C++ Oboe (Low Latency)"
-                        ).forEach { (key, label) ->
-                            val selected = engine == key
-                            Surface(
-                                color = if (selected) Color(0xFFE0F2FE) else Color(0xFFF8FAFC),
-                                border = BorderStroke(1.dp, if (selected) accentBlue else Color(0xFFE2E8F0)),
-                                shape = RoundedCornerShape(9.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable(enabled = !isConnected) { engine = key }
-                            ) {
-                                Box(modifier = Modifier.padding(8.dp), contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = label,
-                                        fontSize = 11.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) Color(0xFF0369A1) else textSecondary
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(
-                            15 to "15ms Low",
-                            30 to "30ms HD+",
-                            50 to "50ms BT Stable"
-                        ).forEach { (ms, label) ->
-                            val selected = jitterMs == ms
-                            Surface(
-                                color = if (selected) Color(0xFFECFDF5) else Color(0xFFF8FAFC),
-                                border = BorderStroke(1.dp, if (selected) accentGreen else Color(0xFFE2E8F0)),
-                                shape = RoundedCornerShape(9.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable {
-                                        jitterMs = ms
-                                        NativeBridge.setJitterBufferMs(ms)
-                                    }
-                            ) {
-                                Box(modifier = Modifier.padding(vertical = 7.dp), contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = label,
-                                        fontSize = 11.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) Color(0xFF065F46) else textSecondary
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Lock Output -> Headphones / TWS", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = textPrimary)
-                            Text(
-                                text = if (isConnected) "Active Route: $routedLabel" else "Keeps PC audio on BT/Wired even when phone media uses Speaker",
-                                fontSize = 10.5.sp,
-                                color = if (isConnected) accentGreen else textSecondary
-                            )
+                            Text("Prefer Bluetooth TWS", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = textPrimary)
+                            Text("Always locks audio onto connected TWS / LE Audio", fontSize = 10.5.sp, color = textSecondary)
                         }
-                        Switch(checked = lockExternalOutput, onCheckedChange = { lockExternalOutput = it }, enabled = !isConnected)
+                        Switch(checked = preferBluetooth, onCheckedChange = { preferBluetooth = it }, enabled = !isConnected)
                     }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Isolate YouTube/Phone -> Speaker (Shizuku)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = textPrimary)
-                            Text(
-                                text = shizukuState.statusMessage,
-                                fontSize = 10.5.sp,
-                                color = if (shizukuState.isolatedActive) accentGreen else if (shizukuState.shizukuRunning) Color(0xFF0369A1) else Color(0xFFB45309)
-                            )
-                        }
-                        Switch(
-                            checked = shizukuIsolate,
-                            onCheckedChange = { next ->
-                                userTouchedShizuku = true
-                                if (next) {
-                                    val st = onRefreshShizuku()
-                                    if (st.shizukuRunning) shizukuIsolate = true
-                                } else {
-                                    shizukuIsolate = false
-                                    shizukuForceSpeaker = false
-                                }
-                            },
-                            enabled = !isConnected
-                        )
-                    }
-
-                    if (shizukuIsolate) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Infinix / MTK Force Speaker (BT Only)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = textPrimary)
-                                Text(
-                                    text = if (externalStatus.hasWiredAnalog && !externalStatus.hasBluetooth) {
-                                        "Disabled on 3.5mm AUX (use BT TWS for split routing)"
-                                    } else {
-                                        "Enable if YouTube ignores Shizuku on Bluetooth TWS"
-                                    },
-                                    fontSize = 10.5.sp,
-                                    color = textSecondary
-                                )
-                            }
-                            Switch(
-                                checked = shizukuForceSpeaker && externalStatus.hasBluetooth,
-                                onCheckedChange = { shizukuForceSpeaker = it },
-                                enabled = !isConnected && externalStatus.hasBluetooth
-                            )
-                        }
-                    }
-
-                    if (externalStatus.hasWiredAnalog && !externalStatus.hasBluetooth) {
-                        Surface(
-                            color = Color(0xFFFFFBEB),
-                            border = BorderStroke(1.dp, Color(0xFFFDE68A)),
-                            shape = RoundedCornerShape(9.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = "3.5mm AUX Split Limit (Infinix/MediaTek): Wired jack shares 1 HAL primary path with Phone Speaker, so OS cannot send App A only to Speaker + PC only to AUX. Use Bluetooth TWS for Speaker split, OR mute/lower Phone Apps Volume above while on 3.5mm AUX.",
-                                fontSize = 10.5.sp,
-                                color = Color(0xFF92400E),
-                                modifier = Modifier.padding(8.dp)
-                            )
-                        }
-                    }
-
-                    Surface(
-                        color = Color(0xFFF8FAFC),
-                        border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
-                        shape = RoundedCornerShape(9.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("OS Media Route: ${shizukuState.mediaRouteProbe}", fontSize = 10.5.sp, color = textPrimary)
-                            Text("PulseBridge Route: $routedLabel", fontSize = 10.5.sp, color = textSecondary)
-                            if (beepResult != null) {
-                                Text(beepResult!!, fontSize = 10.5.sp, fontWeight = FontWeight.Medium, color = accentBlue)
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                OutlinedButton(
-                                    onClick = { onTestShizukuIsolation(shizukuForceSpeaker && externalStatus.hasBluetooth) },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(8.dp),
-                                    border = cardBorder
-                                ) {
-                                    Text("Apply & Check", fontSize = 10.5.sp, color = textPrimary)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        onClearShizukuLocks()
-                                        phoneAppsVolume = 100f
-                                        lastSentAppsVol = 100
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(8.dp),
-                                    border = cardBorder
-                                ) {
-                                    Text("Reset Locks", fontSize = 10.5.sp, color = Color(0xFFB45309))
-                                }
-                                OutlinedButton(
-                                    onClick = { onTestMediaProbeTone { beepResult = it } },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(8.dp),
-                                    border = cardBorder
-                                ) {
-                                    Text("Beep Test", fontSize = 10.5.sp, color = accentBlue)
-                                }
-                            }
-                        }
-                    }
-
-                    if (shizukuState.shizukuRunning && !shizukuState.permissionGranted) {
-                        OutlinedButton(
-                            onClick = { onRefreshShizuku() },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(9.dp),
-                            border = cardBorder
-                        ) {
-                            Text("Grant Shizuku Permission", fontSize = 12.sp, color = accentBlue)
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Headphones / BT Only Guard", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = textPrimary)
-                            Text("Mutes built-in speaker if headset unplugs", fontSize = 10.5.sp, color = textSecondary)
+                            Text("Mutes phone speaker if earbuds disconnect", fontSize = 10.5.sp, color = textSecondary)
                         }
                         Switch(checked = requireExternal, onCheckedChange = { requireExternal = it }, enabled = !isConnected)
                     }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Auto-Pause Phone Media", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = textPrimary)
-                            Text("Off = allows YouTube on Speaker + PC in TWS", fontSize = 10.5.sp, color = textSecondary)
+                            Text("Focus PC Audio (Pause Other Apps)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = textPrimary)
+                            Text("Keeps YouTube/Reels from interrupting PC sound in TWS", fontSize = 10.5.sp, color = textSecondary)
                         }
                         Switch(checked = audioFocus, onCheckedChange = { audioFocus = it }, enabled = !isConnected)
                     }
                 }
             }
 
-            // Background Survival & Infinix XOS Battery Exemption Card
+            // Background Run Survival Card
             Surface(
                 color = if (isBatteryUnrestricted) Color(0xFFECFDF5) else Color(0xFFFFFBEB),
-                border = BorderStroke(
-                    1.dp,
-                    if (isBatteryUnrestricted) Color(0xFFA7F3D0) else Color(0xFFFDE68A)
-                ),
-                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, if (isBatteryUnrestricted) Color(0xFFA7F3D0) else Color(0xFFFDE68A)),
+                shape = RoundedCornerShape(13.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(
-                        text = if (isBatteryUnrestricted) {
-                            "Background Run: Unrestricted Battery Active"
-                        } else {
-                            "Background Run Restricted — Tap Below!"
-                        },
-                        fontSize = 12.5.sp,
+                        text = if (isBatteryUnrestricted) "Background Run: Unrestricted Battery OK" else "Background Run Restricted — Tap Below",
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = if (isBatteryUnrestricted) Color(0xFF065F46) else Color(0xFF92400E)
-                    )
-                    Text(
-                        text = if (isBatteryUnrestricted) {
-                            "MediaSession + WakeLock + WiFiLock keep PC audio streaming cleanly with screen off or app minimized."
-                        } else {
-                            "Android/Infinix XOS battery saver can freeze audio when switching apps or locking screen."
-                        },
-                        fontSize = 10.5.sp,
-                        color = textSecondary
                     )
                     OutlinedButton(
                         onClick = { onRequestUnrestrictedBattery() },
@@ -1160,83 +733,76 @@ fun PulseBridgeSimpleScreen(
                         border = BorderStroke(1.dp, if (isBatteryUnrestricted) Color(0xFFA7F3D0) else Color(0xFFF59E0B))
                     ) {
                         Text(
-                            text = if (isBatteryUnrestricted) "Battery Settings (Unrestricted OK)" else "Fix Background Run (Allow Unrestricted Battery)",
-                            fontSize = 11.5.sp,
+                            text = if (isBatteryUnrestricted) "Battery Settings (Unrestricted OK)" else "Fix Background Run (Allow Unrestricted)",
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = if (isBatteryUnrestricted) Color(0xFF065F46) else Color(0xFF92400E)
                         )
                     }
                     Text(
-                        text = "Infinix XOS tip: Also enable Phone Master -> Toolbox -> Auto-start -> PulseBridge, and lock the app card in Recents.",
+                        text = "Tip: On Infinix/Xiaomi/Realme phones, also turn ON Auto-start for PulseBridge in Phone Master / Battery Manager.",
                         fontSize = 10.sp,
                         color = textSecondary
                     )
                 }
             }
+
+            // Honest Bluetooth Physics Note
+            Surface(
+                color = Color(0xFFF8FAFC),
+                border = cardBorder,
+                shape = RoundedCornerShape(11.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Bluetooth Latency Truth: PulseBridge Wi-Fi adds only ~15–25ms. Total delay depends on your earbuds' codec (SBC ~200ms · AAC ~150ms · aptX ~100ms · LE Audio LC3 ~40ms) — zero Developer Mode required.",
+                    fontSize = 10.sp,
+                    color = textSecondary,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (isConnected) {
-                OutlinedButton(
-                    onClick = {
-                        isMuted = !isMuted
-                        AudioRelayService.isMutedState = isMuted
-                        NativeBridge.setMuted(isMuted)
-                    },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    border = cardBorder
-                ) {
-                    Text(if (isMuted) "Unmute Audio" else "Mute Audio", color = textPrimary)
-                }
-            }
-
-            Button(
-                onClick = {
-                    if (!isConnected) {
-                        val target = pcIp.trim()
-                        if (target.isEmpty()) {
-                            validationError = "Enter your PC's Wi-Fi IP shown in the Windows PulseBridge app."
-                        } else {
-                            validationError = null
-                            onStartAudio(
-                                BridgeLaunchConfig(
-                                    mode = mode,
-                                    pcIp = target,
-                                    engine = engine,
-                                    jitterMs = jitterMs,
-                                    audioFocus = audioFocus,
-                                    requireExternalOutput = requireExternal,
-                                    lockExternalOutput = lockExternalOutput,
-                                    shizukuIsolate = shizukuIsolate,
-                                    shizukuForceSpeaker = shizukuForceSpeaker && externalStatus.hasBluetooth,
-                                    outputTarget = outputTarget,
-                                    pcVolumePct = pcVolumePct.toInt(),
-                                    pcMuted = isMuted
-                                )
-                            )
-                            isConnected = true
-                        }
+        Button(
+            onClick = {
+                if (!isConnected) {
+                    val target = pcIp.trim()
+                    if (target.isEmpty()) {
+                        validationError = "Enter your PC's Wi-Fi IP shown in the Windows PulseBridge app."
                     } else {
-                        onStopAudio()
-                        isConnected = false
+                        validationError = null
+                        onStartAudio(
+                            ReceiverConfig(
+                                pcIp = target,
+                                jitterMs = jitterMs,
+                                audioFocus = audioFocus,
+                                requireExternal = requireExternal,
+                                preferBluetooth = preferBluetooth,
+                                pcVolumePct = pcVolumePct.toInt(),
+                                pcMuted = isMuted
+                            )
+                        )
+                        isConnected = true
                     }
-                },
-                modifier = Modifier.fillMaxWidth().height(52.dp),
-                shape = RoundedCornerShape(13.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isConnected) Color(0xFFDC2626) else accentGreen
-                )
-            ) {
-                Text(
-                    text = if (isConnected) "Stop Audio" else "Connect & Start",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White
-                )
-            }
+                } else {
+                    onStopAudio()
+                    isConnected = false
+                }
+            },
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+            shape = RoundedCornerShape(13.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (isConnected) Color(0xFFDC2626) else accentGreen
+            )
+        ) {
+            Text(
+                text = if (isConnected) "Stop Audio" else "Connect & Start",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White
+            )
         }
     }
 }
