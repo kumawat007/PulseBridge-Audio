@@ -1,7 +1,7 @@
 [package]
 name = "pulsebridge-desktop"
-version = "2.0.2"
-description = "PulseBridge v2.0.2 — Pure PC to Bluetooth TWS HD+ Audio Bridge"
+version = "2.1.0"
+description = "PulseBridge v2.1.0 — Studio-Clean Zero-Noise PC to Bluetooth TWS Audio Bridge"
 edition = "2021"
 
 [lib]

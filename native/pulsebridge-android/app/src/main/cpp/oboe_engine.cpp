@@ -40,6 +40,14 @@ inline bool isPrivateOrLanIpv4(uint32_t networkOrderAddr) {
     return false;
 }
 
+inline float hermiteSample(float y0, float y1, float y2, float y3, float t) {
+    const float c0 = y1;
+    const float c1 = 0.5f * (y2 - y0);
+    const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+    const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+    return ((c3 * t + c2) * t + c1) * t + c0;
+}
+
 inline int64_t nowMs() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
@@ -108,11 +116,12 @@ struct ReorderSlot {
 } // namespace
 
 /**
- * PulseBridge v2.0.0 — Pure PC -> Bluetooth TWS / Headphones Oboe Engine
- * - Native AAudio via Google Oboe 1.9.3 with Float32 primary (zero extra quantization into A2DP/LE Audio)
- * - Automatic LatencyTuner (starts at 2 * framesPerBurst, adapts upward only on real xRuns)
+ * PulseBridge v2.1.0 — Studio-Clean Zero-Noise Oboe Engine
+ * - Pure CELT music playback (zero forced SILK/LBRR speech downgrade or fake FEC corruption)
+ * - 4-point Hermite cubic resampler + ultra-gentle smoothed drift (+/-1 cent max)
+ * - Cosine fade-out/fade-in on underrun, re-prime, and stall trim (zero pops/clicks)
+ * - Smart Bluetooth TWS Output Mode: Auto (BT Safe burst*4 / Wired LowLatency), Safe (OpenSL ES), Low-Latency
  * - Zero Shizuku, Zero Microphone, Zero Developer Mode, Zero Hidden APIs
- * - 32-slot UDP sequence reorder buffer + true Opus In-Band FEC (decode_fec = 1) + Lossless PCM16 (0ms codec delay)
  */
 class PulseOboeEngine : public oboe::AudioStreamDataCallback,
                         public oboe::AudioStreamErrorCallback {
@@ -136,13 +145,18 @@ public:
         speakerPort_ = speakerPort;
         primed_ = false;
         fracPhase_ = 0.0;
-        prevL_ = prevR_ = currL_ = currR_ = 0.0f;
-        lastPacketFrames_ = kDefaultFrameFrames;
+        driftStep_ = 1.0;
+        fadeGain_ = 0.0f;
+        pendingTrimFade_ = false;
+        hL_.fill(0.0f);
+        hR_.fill(0.0f);
+        lastPacketFrames_ = 480; // 10ms default (studio profile)
 
         rxPackets_.store(0, std::memory_order_relaxed);
         lostPackets_.store(0, std::memory_order_relaxed);
         fecRecoveredPackets_.store(0, std::memory_order_relaxed);
         reorderedPackets_.store(0, std::memory_order_relaxed);
+        underrunCount_.store(0, std::memory_order_relaxed);
         activeCodecCode_.store(0, std::memory_order_relaxed);
         streamSampleRate_.store(0, std::memory_order_relaxed);
         streamBurstFrames_.store(0, std::memory_order_relaxed);
@@ -174,9 +188,9 @@ public:
         }
         int reuse = 1;
         setsockopt(speakerSockFd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-        int rcvBuf = 262144;
+        int rcvBuf = 524288;
         setsockopt(speakerSockFd_, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
-        timeval tv{0, 8000}; // 8ms timeout drives timely reorder/FEC flush
+        timeval tv{0, 5000}; // 5ms timeout drives timely reorder flush without premature PLC
         setsockopt(speakerSockFd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
         sockaddr_in bindAddr{};
@@ -236,7 +250,20 @@ public:
 
     void setMuted(bool muted) { muted_.store(muted, std::memory_order_relaxed); }
     void setVolume(int pct) { volumePct_.store(std::clamp(pct, 0, 200), std::memory_order_relaxed); }
-    void setJitterBufferMs(int ms) { jitterMs_.store(std::clamp(ms, 10, 80), std::memory_order_relaxed); }
+    void setJitterBufferMs(int ms) { jitterMs_.store(std::clamp(ms, 15, 100), std::memory_order_relaxed); }
+    void setOutputMode(int mode) {
+        const int clamped = std::clamp(mode, 0, 2);
+        const int prev = outputMode_.exchange(clamped, std::memory_order_relaxed);
+        if (prev != clamped && running_.load(std::memory_order_acquire)) {
+            requestStreamRestart();
+        }
+    }
+    void setActiveOutputIsBluetooth(bool isBt) {
+        const bool prev = activeOutputIsBt_.exchange(isBt, std::memory_order_relaxed);
+        if (prev != isBt && outputMode_.load(std::memory_order_relaxed) == 0 && running_.load(std::memory_order_acquire)) {
+            requestStreamRestart();
+        }
+    }
     void setExternalOutputAllowed(bool allowed, int deviceId) {
         const int prevId = preferredDeviceId_.exchange(deviceId, std::memory_order_relaxed);
         externalOutputAllowed_.store(allowed, std::memory_order_relaxed);
@@ -255,6 +282,7 @@ public:
     int getLostPackets() const { return lostPackets_.load(std::memory_order_relaxed); }
     int getFecRecoveredPackets() const { return fecRecoveredPackets_.load(std::memory_order_relaxed); }
     int getReorderedPackets() const { return reorderedPackets_.load(std::memory_order_relaxed); }
+    int getUnderrunCount() const { return underrunCount_.load(std::memory_order_relaxed); }
     int getActiveCodecCode() const { return activeCodecCode_.load(std::memory_order_relaxed); } // 0=Wait, 1=Opus, 2=PCM16
     int getStreamSampleRate() const { return streamSampleRate_.load(std::memory_order_relaxed); }
     int getStreamBurstFrames() const { return streamBurstFrames_.load(std::memory_order_relaxed); }
@@ -324,9 +352,10 @@ public:
 private:
     void renderSpeakerFrames(float* samples, int32_t numFrames) {
         const size_t totalSamples = static_cast<size_t>(numFrames) * kChannels;
-        const float gain = muted_.load(std::memory_order_relaxed)
-                               ? 0.0f
-                               : static_cast<float>(volumePct_.load(std::memory_order_relaxed)) / 100.0f;
+        const float targetGain = muted_.load(std::memory_order_relaxed)
+                                     ? 0.0f
+                                     : static_cast<float>(volumePct_.load(std::memory_order_relaxed)) / 100.0f;
+        constexpr float kFadeStep = 1.0f / 64.0f; // 1.33ms smooth click-free ramp
 
         if (!externalOutputAllowed_.load(std::memory_order_relaxed)) {
             float discard[kMaxFrameSamples];
@@ -334,68 +363,117 @@ private:
                 speakerRing_.pop(discard, kMaxFrameSamples);
             }
             primed_ = false;
+            fadeGain_ = 0.0f;
             std::fill(samples, samples + totalSamples, 0.0f);
             levelX1000_.store(0, std::memory_order_relaxed);
             return;
         }
 
         const size_t jitterSamples = static_cast<size_t>(jitterMs_.load(std::memory_order_relaxed)) * 48 * kChannels;
-        const size_t maxBacklogSamples = jitterSamples + static_cast<size_t>(48 * 140 * kChannels);
+        const size_t maxBacklogSamples = jitterSamples + static_cast<size_t>(48 * 220 * kChannels);
         size_t avail = speakerRing_.available();
         if (avail > maxBacklogSamples) {
-            // Trim stale Wi-Fi burst lag down to target jitter + 15ms for tight video/gaming sync
-            const size_t keepTarget = jitterSamples + static_cast<size_t>(48 * 15 * kChannels);
-            float discard[kMaxFrameSamples];
-            while (avail > keepTarget && speakerRing_.available() >= kMaxFrameSamples) {
-                if (speakerRing_.pop(discard, kMaxFrameSamples) == 0) break;
-                avail = speakerRing_.available();
-            }
+            pendingTrimFade_ = true;
         }
+
+        if (pendingTrimFade_) {
+            // Smoothly fade down to silence before discarding stale burst lag (zero click!)
+            float peak = 0.0f;
+            for (int32_t f = 0; f < numFrames; ++f) {
+                fadeGain_ = std::max(0.0f, fadeGain_ - kFadeStep);
+                const float g = fadeGain_ * targetGain;
+                const float l = softLimit(hL_[2] * g);
+                const float r = softLimit(hR_[2] * g);
+                samples[f * 2] = l;
+                samples[f * 2 + 1] = r;
+                peak = std::max(peak, std::max(std::abs(l), std::abs(r)));
+            }
+            if (fadeGain_ <= 0.0001f) {
+                const size_t keepTarget = jitterSamples + static_cast<size_t>(48 * 20 * kChannels);
+                float discard[kMaxFrameSamples];
+                while (speakerRing_.available() > keepTarget && speakerRing_.available() >= kMaxFrameSamples) {
+                    if (speakerRing_.pop(discard, kMaxFrameSamples) == 0) break;
+                }
+                pendingTrimFade_ = false;
+                primed_ = false;
+                driftStep_ = 1.0;
+            }
+            levelX1000_.store(static_cast<int>(std::min(1.0f, peak) * 1000.0f), std::memory_order_relaxed);
+            return;
+        }
+
         if (!primed_) {
             if (avail < jitterSamples) {
-                std::fill(samples, samples + totalSamples, 0.0f);
+                // Smoothly finish fading any residual sample down to zero instead of hard step!
+                for (int32_t f = 0; f < numFrames; ++f) {
+                    fadeGain_ = std::max(0.0f, fadeGain_ - kFadeStep);
+                    const float g = fadeGain_ * targetGain;
+                    samples[f * 2] = softLimit(hL_[2] * g);
+                    samples[f * 2 + 1] = softLimit(hR_[2] * g);
+                }
+                if (fadeGain_ <= 0.0001f) {
+                    levelX1000_.store(0, std::memory_order_relaxed);
+                }
                 return;
             }
             primed_ = true;
+            driftStep_ = 1.0;
         }
 
+        // Wide +/-15ms deadband keeps step == 1.0 (bit-clean). Beyond that, gently slew
+        // up to +/-0.0006 (+/-1 cent — completely inaudible) to absorb crystal clock drift.
         const ssize_t error = static_cast<ssize_t>(avail) - static_cast<ssize_t>(jitterSamples);
-        const ssize_t deadband = static_cast<ssize_t>(480 * kChannels); // 10ms tolerance
-        double step = 1.0;
-        if (error > static_cast<ssize_t>(48 * 45 * kChannels)) step = 1.005;
-        else if (error > deadband * 2) step = 1.0015;
-        else if (error < -deadband) step = 0.9985;
+        const ssize_t deadband = static_cast<ssize_t>(48 * 15 * kChannels);
+        double targetStep = 1.0;
+        if (error > deadband) {
+            const double excessMs = static_cast<double>(error - deadband) / (48.0 * kChannels);
+            targetStep = 1.0 + std::min(0.0006, excessMs * 0.000008);
+        } else if (error < -deadband) {
+            const double deficitMs = static_cast<double>(-error - deadband) / (48.0 * kChannels);
+            targetStep = 1.0 - std::min(0.0006, deficitMs * 0.000008);
+        }
+        driftStep_ += (targetStep - driftStep_) * 0.05;
 
         float peak = 0.0f;
+        bool underrunHit = false;
         for (int32_t f = 0; f < numFrames; ++f) {
-            while (fracPhase_ >= 1.0) {
+            while (!underrunHit && fracPhase_ >= 1.0) {
                 float pair[2]{0.0f, 0.0f};
                 if (speakerRing_.pop(pair, 2) == 2) {
-                    prevL_ = currL_;
-                    prevR_ = currR_;
-                    currL_ = pair[0];
-                    currR_ = pair[1];
+                    hL_[0] = hL_[1]; hL_[1] = hL_[2]; hL_[2] = hL_[3]; hL_[3] = pair[0];
+                    hR_[0] = hR_[1]; hR_[1] = hR_[2]; hR_[2] = hR_[3]; hR_[3] = pair[1];
                 } else {
+                    underrunHit = true;
                     primed_ = false;
+                    underrunCount_.fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
                 fracPhase_ -= 1.0;
             }
-            const float t = static_cast<float>(fracPhase_);
-            const float l = softLimit((prevL_ + (currL_ - prevL_) * t) * gain);
-            const float r = softLimit((prevR_ + (currR_ - prevR_) * t) * gain);
+            if (underrunHit) {
+                fadeGain_ = std::max(0.0f, fadeGain_ - kFadeStep);
+            } else {
+                fadeGain_ = std::min(1.0f, fadeGain_ + kFadeStep);
+            }
+            const float g = fadeGain_ * targetGain;
+            const float t = static_cast<float>(std::clamp(fracPhase_, 0.0, 1.0));
+            const float l = softLimit(hermiteSample(hL_[0], hL_[1], hL_[2], hL_[3], t) * g);
+            const float r = softLimit(hermiteSample(hR_[0], hR_[1], hR_[2], hR_[3], t) * g);
             samples[f * 2] = l;
             samples[f * 2 + 1] = r;
             peak = std::max(peak, std::max(std::abs(l), std::abs(r)));
-            fracPhase_ += step;
+            if (!underrunHit) {
+                fracPhase_ += driftStep_;
+            }
         }
         levelX1000_.store(static_cast<int>(std::min(1.0f, peak) * 1000.0f), std::memory_order_relaxed);
     }
 
-    bool tryOpenSpeaker(oboe::AudioFormat fmt, oboe::PerformanceMode perf, int deviceId) {
+    bool tryOpenSpeaker(oboe::AudioApi api, oboe::AudioFormat fmt, oboe::PerformanceMode perf, int deviceId, int minBurstMult) {
         std::shared_ptr<oboe::AudioStream> candidate;
         oboe::AudioStreamBuilder builder;
         builder.setDirection(oboe::Direction::Output)
+            ->setAudioApi(api)
             ->setSharingMode(oboe::SharingMode::Shared)
             ->setPerformanceMode(perf)
             ->setFormat(fmt)
@@ -417,7 +495,10 @@ private:
 
         const int32_t burst = candidate->getFramesPerBurst();
         if (burst > 0) {
-            candidate->setBufferSizeInFrames(burst * 2);
+            const int32_t floorFrames = (minBurstMult >= 4) ? 1920 : 0; // >=40ms safe floor for BT TWS / Safe mode
+            const int32_t desired = std::max(burst * minBurstMult, floorFrames);
+            const int32_t cap = candidate->getBufferCapacityInFrames();
+            candidate->setBufferSizeInFrames(cap > 0 ? std::min(desired, cap) : desired);
         }
 
         // Assign format, tuner, and stream strictly BEFORE requestStart() so zero races occur inside onAudioReady()
@@ -425,7 +506,8 @@ private:
         speakerIsInt16_.store(isInt16, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(streamMutex_);
-            if (candidate->getAudioApi() == oboe::AudioApi::AAudio) {
+            // Use dynamic LatencyTuner only in Low-Latency mode; keep BT/Safe buffer rock-steady to prevent crackle
+            if (candidate->getAudioApi() == oboe::AudioApi::AAudio && perf == oboe::PerformanceMode::LowLatency) {
                 latencyTuner_ = std::make_unique<oboe::LatencyTuner>(*candidate);
             } else {
                 latencyTuner_.reset();
@@ -455,19 +537,31 @@ private:
         closeSpeakerStream(alreadyClosedStream);
 
         const int targetId = preferredDeviceId_.load(std::memory_order_relaxed);
+        const int mode = outputMode_.load(std::memory_order_relaxed);
+        const bool isBt = activeOutputIsBt_.load(std::memory_order_relaxed);
+
+        // Mode 0 = Auto (BT TWS -> None + burst*4 safe floor; Wired -> LowLatency + burst*2)
+        // Mode 1 = Safe / No Crackle (OpenSL ES + None + burst*4 — AudioRelay's OEM static fix)
+        // Mode 2 = Force Low-Latency (AAudio LowLatency + burst*2)
+        const bool useSafeMode = (mode == 1) || (mode == 0 && isBt);
+        const int burstMult = useSafeMode ? 4 : 2;
+        const oboe::PerformanceMode primaryPerf = useSafeMode ? oboe::PerformanceMode::None : oboe::PerformanceMode::LowLatency;
+        const oboe::AudioApi primaryApi = (mode == 1) ? oboe::AudioApi::OpenSLES : oboe::AudioApi::AAudio;
+
         bool ok = false;
+        auto attemptDevice = [&](int id) -> bool {
+            if (tryOpenSpeaker(primaryApi, oboe::AudioFormat::Float, primaryPerf, id, burstMult)) return true;
+            if (tryOpenSpeaker(primaryApi, oboe::AudioFormat::I16, primaryPerf, id, burstMult)) return true;
+            if (tryOpenSpeaker(oboe::AudioApi::Unspecified, oboe::AudioFormat::Float, oboe::PerformanceMode::None, id, 4)) return true;
+            if (tryOpenSpeaker(oboe::AudioApi::Unspecified, oboe::AudioFormat::I16, oboe::PerformanceMode::None, id, 4)) return true;
+            return false;
+        };
+
         if (targetId > 0) {
-            ok = tryOpenSpeaker(oboe::AudioFormat::Float, oboe::PerformanceMode::LowLatency, targetId) ||
-                 tryOpenSpeaker(oboe::AudioFormat::Float, oboe::PerformanceMode::None, targetId) ||
-                 tryOpenSpeaker(oboe::AudioFormat::I16, oboe::PerformanceMode::LowLatency, targetId) ||
-                 tryOpenSpeaker(oboe::AudioFormat::I16, oboe::PerformanceMode::None, targetId);
+            ok = attemptDevice(targetId);
         }
         if (!ok) {
-            // Fallback to OS default Bluetooth/external output if explicit ID rejected
-            ok = tryOpenSpeaker(oboe::AudioFormat::Float, oboe::PerformanceMode::LowLatency, oboe::kUnspecified) ||
-                 tryOpenSpeaker(oboe::AudioFormat::Float, oboe::PerformanceMode::None, oboe::kUnspecified) ||
-                 tryOpenSpeaker(oboe::AudioFormat::I16, oboe::PerformanceMode::LowLatency, oboe::kUnspecified) ||
-                 tryOpenSpeaker(oboe::AudioFormat::I16, oboe::PerformanceMode::None, oboe::kUnspecified);
+            ok = attemptDevice(oboe::kUnspecified);
         }
         if (!ok) {
             streamActive_.store(false, std::memory_order_relaxed);
@@ -669,37 +763,26 @@ private:
                     waitStartMs = now;
                     break;
                 }
-                const int64_t maxWaitMs = (jitterMs_.load(std::memory_order_relaxed) <= 20) ? 12 : 20;
-                if ((now - waitStartMs) < maxWaitMs && gapAhead < 6) {
+                const int64_t pktMs = std::max(5, lastPacketFrames_ / 48);
+                const int64_t targetJitter = jitterMs_.load(std::memory_order_relaxed);
+                const int64_t maxWaitMs = std::clamp<int64_t>(std::max<int64_t>(pktMs * 2 + 10, targetJitter - 5), 18, 60);
+                if ((now - waitStartMs) < maxWaitMs && gapAhead < 8) {
                     break;
                 }
 
-                // Gap timed out -> attempt real Opus In-Band FEC using packet (nextSeq + 1)!
-                const ReorderSlot& nxt = slots[(nextSeq + 1) & (kReorderSlots - 1)];
-                bool recovered = false;
-                if (nxt.occupied && nxt.seq == (nextSeq + 1) && nxt.flags == kFlagOpus) {
-                    int fecFrames = opus_decode_float(
-                        decoder_,
-                        nxt.payload.data(),
-                        static_cast<opus_int32>(nxt.len),
-                        pcm,
-                        lastPacketFrames_,
-                        1 // decode_fec = 1 -> real in-band FEC!
-                    );
-                    if (fecFrames > 0) {
-                        speakerRing_.push(pcm, static_cast<size_t>(fecFrames) * kChannels);
-                        fecRecoveredPackets_.fetch_add(1, std::memory_order_relaxed);
-                        recovered = true;
-                    }
-                }
-                if (!recovered) {
-                    // Fallback to Opus PLC (smooth concealment rather than hard click/silence)
+                // Pure CELT music stream: never invoke decode_fec=1 (CELT carries no LBRR FEC).
+                // Use smooth Opus PLC only for genuine timed-out packet loss, or quiet concealment for PCM16.
+                if (activeCodecCode_.load(std::memory_order_relaxed) == 1) {
                     int plcFrames = opus_decode_float(decoder_, nullptr, 0, pcm, lastPacketFrames_, 0);
                     if (plcFrames > 0) {
                         speakerRing_.push(pcm, static_cast<size_t>(plcFrames) * kChannels);
                     }
-                    lostPackets_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    const size_t zeroSamples = static_cast<size_t>(std::clamp(lastPacketFrames_, 120, kMaxFrameFrames)) * kChannels;
+                    std::fill(pcm, pcm + zeroSamples, 0.0f);
+                    speakerRing_.push(pcm, zeroSamples);
                 }
+                lostPackets_.fetch_add(1, std::memory_order_relaxed);
 
                 cur.occupied = false;
                 ++nextSeq;
@@ -732,13 +815,16 @@ private:
     std::atomic<bool> externalOutputAllowed_{false};
     std::atomic<int> preferredDeviceId_{0};
     std::atomic<int> volumePct_{100};
-    std::atomic<int> jitterMs_{25};
+    std::atomic<int> jitterMs_{40};
+    std::atomic<int> outputMode_{0}; // 0=Auto (BT Safe/Wired LL), 1=Safe (OpenSL ES), 2=Low-Latency
+    std::atomic<bool> activeOutputIsBt_{true};
     std::atomic<int> levelX1000_{0};
 
     std::atomic<int> rxPackets_{0};
     std::atomic<int> lostPackets_{0};
     std::atomic<int> fecRecoveredPackets_{0};
     std::atomic<int> reorderedPackets_{0};
+    std::atomic<int> underrunCount_{0};
     std::atomic<int> activeCodecCode_{0};
     std::atomic<int> streamSampleRate_{0};
     std::atomic<int> streamBurstFrames_{0};
@@ -752,6 +838,10 @@ private:
     std::thread speakerThread_;
 
     bool primed_ = false;
+    bool pendingTrimFade_ = false;
     double fracPhase_ = 0.0;
-    float prevL_ = 0.0f, prevR_ = 0.0f, currL_ = 0.0f, currR_ = 0.0f;
+    double driftStep_ = 1.0;
+    float fadeGain_ = 0.0f;
+    std::array<float, 4> hL_{};
+    std::array<float, 4> hR_{};
 };

@@ -30,6 +30,144 @@ pub const FLAG_CONTROL: u8 = 0x04;
 pub const FLAG_PCM16: u8 = 0x05; // Lossless 48kHz / 16-bit stereo (0.0ms codec delay)
 
 #[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
+}
+
+/// Requests 1ms Windows scheduler timer resolution while streaming so packet cadence stays smooth
+/// instead of clumping on Windows' default 15.6ms timer tick.
+struct HighResTimerGuard;
+
+impl HighResTimerGuard {
+    fn enable() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            let _ = timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            let _ = timeEndPeriod(1);
+        }
+    }
+}
+
+/// Smooth soft-limiter matching the Android receiver so Bridge Gain > 100% never hard-clips
+/// inside Opus or PCM16 encoding. Bit-exact for |x| <= 0.90.
+#[inline]
+pub fn soft_limit(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.90 {
+        return x;
+    }
+    let excess = ax - 0.90;
+    let shaped = 0.90 + 0.095 * (excess / (0.095 + excess));
+    if x >= 0.0 { shaped } else { -shaped }
+}
+
+/// Continuous-phase 4-point Hermite cubic resampler (48kHz stereo target).
+/// Preserves fractional phase across WASAPI callbacks to eliminate 100Hz boundary buzz.
+pub struct Stereo48kResampler {
+    in_channels: usize,
+    in_rate: u32,
+    phase: f64,
+    hist_l: [f32; 4],
+    hist_r: [f32; 4],
+    scratch: [f32; 512],
+}
+
+impl Stereo48kResampler {
+    pub fn new(in_channels: usize, in_rate: u32) -> Self {
+        Self {
+            in_channels: in_channels.max(1),
+            in_rate: in_rate.max(1),
+            phase: 0.0,
+            hist_l: [0.0; 4],
+            hist_r: [0.0; 4],
+            scratch: [0.0; 512],
+        }
+    }
+
+    #[inline]
+    fn hermite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+        let c0 = y1;
+        let c1 = 0.5 * (y2 - y0);
+        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+        ((c3 * t + c2) * t + c1) * t + c0
+    }
+
+    pub fn push_interleaved(&mut self, input: &[f32], producer: &mut ringbuf::HeapProd<f32>) {
+        if input.is_empty() {
+            return;
+        }
+        let in_frames = input.len() / self.in_channels;
+        if in_frames == 0 {
+            return;
+        }
+        if self.in_channels == 2 && self.in_rate == SAMPLE_RATE {
+            let _ = producer.push_slice(&input[..in_frames * 2]);
+            return;
+        }
+
+        let step = self.in_rate as f64 / SAMPLE_RATE as f64;
+        let mut out_len = 0usize;
+
+        for f in 0..in_frames {
+            let l = input[f * self.in_channels];
+            let r = if self.in_channels == 1 {
+                l
+            } else {
+                input[f * self.in_channels + 1]
+            };
+            self.hist_l[0] = self.hist_l[1];
+            self.hist_l[1] = self.hist_l[2];
+            self.hist_l[2] = self.hist_l[3];
+            self.hist_l[3] = l;
+            self.hist_r[0] = self.hist_r[1];
+            self.hist_r[1] = self.hist_r[2];
+            self.hist_r[2] = self.hist_r[3];
+            self.hist_r[3] = r;
+
+            while self.phase < 1.0 {
+                let t = self.phase as f32;
+                self.scratch[out_len] = Self::hermite(
+                    self.hist_l[0],
+                    self.hist_l[1],
+                    self.hist_l[2],
+                    self.hist_l[3],
+                    t,
+                );
+                self.scratch[out_len + 1] = Self::hermite(
+                    self.hist_r[0],
+                    self.hist_r[1],
+                    self.hist_r[2],
+                    self.hist_r[3],
+                    t,
+                );
+                out_len += 2;
+                if out_len == self.scratch.len() {
+                    let _ = producer.push_slice(&self.scratch);
+                    out_len = 0;
+                }
+                self.phase += step;
+            }
+            self.phase -= 1.0;
+        }
+        if out_len > 0 {
+            let _ = producer.push_slice(&self.scratch[..out_len]);
+        }
+    }
+}
+
+#[cfg(windows)]
 #[link(name = "ws2_32")]
 extern "system" {
     fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
@@ -65,7 +203,7 @@ pub fn encode_pcm16_packet(seq: u32, frame_frames: usize, frame: &[f32], out: &m
     out[8..10].copy_from_slice(&1536u16.to_le_bytes());
     out[10] = FLAG_PCM16;
     for (i, &sample) in frame.iter().enumerate() {
-        let s = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
+        let s = (soft_limit(sample).clamp(-1.0, 1.0) * 32767.0).round() as i16;
         let idx = 11 + i * 2;
         out[idx..idx + 2].copy_from_slice(&s.to_le_bytes());
     }
@@ -91,28 +229,28 @@ impl AudioQualityProfile {
     pub fn from_name(name: Option<&str>) -> Self {
         match name.unwrap_or("studio") {
             "lossless" => Self {
-                frame_frames: 240, // 5ms (960B payload + 11B header = 971B UDP, zero MTU fragmentation)
+                frame_frames: 240, // 5ms (960B payload + 11B header = 971B UDP, safe under VPN/PPPoE MTU)
                 bitrate_bps: 1_536_000,
                 is_lossless_pcm: true,
                 packet_loss_perc: 0,
             },
             "low_latency" => Self {
-                frame_frames: 240, // 5ms
+                frame_frames: 240, // 5ms pure CELT music (zero SILK/LBRR speech downgrade!)
                 bitrate_bps: 384_000,
                 is_lossless_pcm: false,
-                packet_loss_perc: 10,
+                packet_loss_perc: 0,
             },
             "stable" => Self {
-                frame_frames: 960, // 20ms
-                bitrate_bps: 256_000,
+                frame_frames: 960, // 20ms pure CELT music
+                bitrate_bps: 320_000,
                 is_lossless_pcm: false,
-                packet_loss_perc: 15,
+                packet_loss_perc: 0,
             },
             _ => Self {
-                frame_frames: 480, // 10ms
+                frame_frames: 480, // 10ms pure CELT music (510 kbps VBR, studio transparent)
                 bitrate_bps: 510_000,
                 is_lossless_pcm: false,
-                packet_loss_perc: 10,
+                packet_loss_perc: 0,
             },
         }
     }
@@ -516,68 +654,6 @@ pub fn spawn_phone_mic_receiver(
     Ok(handle)
 }
 
-fn push_interleaved_to_stereo_48k(
-    input: &[f32],
-    in_channels: usize,
-    in_rate: u32,
-    producer: &mut ringbuf::HeapProd<f32>,
-) {
-    if in_channels == 0 || input.is_empty() {
-        return;
-    }
-    let in_frames = input.len() / in_channels;
-    if in_frames == 0 {
-        return;
-    }
-
-    if in_channels == 2 && in_rate == SAMPLE_RATE {
-        let _ = producer.push_slice(&input[..in_frames * 2]);
-        return;
-    }
-
-    let out_frames = if in_rate == SAMPLE_RATE {
-        in_frames
-    } else {
-        ((in_frames as u64 * SAMPLE_RATE as u64) / in_rate.max(1) as u64).max(1) as usize
-    };
-
-    let mut scratch = [0f32; 512];
-    let mut scratch_len = 0usize;
-
-    for out_f in 0..out_frames {
-        let src_pos = if in_rate == SAMPLE_RATE {
-            out_f as f64
-        } else {
-            (out_f as f64 * in_rate as f64) / SAMPLE_RATE as f64
-        };
-        let i0 = (src_pos.floor() as usize).min(in_frames - 1);
-        let i1 = (i0 + 1).min(in_frames - 1);
-        let t = (src_pos - i0 as f64) as f32;
-
-        let (l0, r0) = if in_channels == 1 {
-            (input[i0], input[i0])
-        } else {
-            (input[i0 * in_channels], input[i0 * in_channels + 1])
-        };
-        let (l1, r1) = if in_channels == 1 {
-            (input[i1], input[i1])
-        } else {
-            (input[i1 * in_channels], input[i1 * in_channels + 1])
-        };
-
-        scratch[scratch_len] = l0 + (l1 - l0) * t;
-        scratch[scratch_len + 1] = r0 + (r1 - r0) * t;
-        scratch_len += 2;
-        if scratch_len == scratch.len() {
-            let _ = producer.push_slice(&scratch);
-            scratch_len = 0;
-        }
-    }
-    if scratch_len > 0 {
-        let _ = producer.push_slice(&scratch[..scratch_len]);
-    }
-}
-
 /// PC -> Phone (WASAPI Loopback System Audio streamed to Phone Speaker)
 pub fn spawn_pc_speaker_sender(
     explicit_phone_ip: Option<String>,
@@ -613,13 +689,17 @@ pub fn spawn_pc_speaker_sender(
     let run_cb = Arc::clone(&running);
 
     let handle = thread::spawn(move || {
+        let _timer_guard = HighResTimerGuard::enable();
         let err_cb = Arc::clone(&last_error);
+        let mut resampler_f32 = Stereo48kResampler::new(in_channels, in_rate);
+        let mut resampler_i16 = Stereo48kResampler::new(in_channels, in_rate);
+        let mut resampler_u16 = Stereo48kResampler::new(in_channels, in_rate);
         let stream_res = match sample_format {
             cpal::SampleFormat::F32 => playback.build_input_stream(
                 &cfg,
                 move |data: &[f32], _| {
                     if run_cb.load(Ordering::Relaxed) {
-                        push_interleaved_to_stereo_48k(data, in_channels, in_rate, &mut producer);
+                        resampler_f32.push_interleaved(data, &mut producer);
                     }
                 },
                 move |err| set_error(&err_cb, format!("WASAPI loopback error: {err}")),
@@ -634,7 +714,7 @@ pub fn spawn_pc_speaker_sender(
                             for (i, &s) in chunk.iter().enumerate() {
                                 buf[i] = s as f32 / 32768.0;
                             }
-                            push_interleaved_to_stereo_48k(&buf[..chunk.len()], in_channels, in_rate, &mut producer);
+                            resampler_i16.push_interleaved(&buf[..chunk.len()], &mut producer);
                         }
                     }
                 },
@@ -650,7 +730,7 @@ pub fn spawn_pc_speaker_sender(
                             for (i, &s) in chunk.iter().enumerate() {
                                 buf[i] = (s as f32 - 32768.0) / 32768.0;
                             }
-                            push_interleaved_to_stereo_48k(&buf[..chunk.len()], in_channels, in_rate, &mut producer);
+                            resampler_u16.push_interleaved(&buf[..chunk.len()], &mut producer);
                         }
                     }
                 },
@@ -687,9 +767,13 @@ pub fn spawn_pc_speaker_sender(
             let _ = enc.set_signal(Signal::Music);
             let _ = enc.set_bandwidth(Bandwidth::Fullband);
             let _ = enc.set_complexity(10);
-            let _ = enc.set_inband_fec(true);
-            let _ = enc.set_packet_loss_perc(quality.packet_loss_perc);
-            let _ = enc.set_vbr(false);
+            // IMPORTANT: Keep in-band FEC OFF in pure Music mode!
+            // libopus FEC=1 forces CELT music down into SILK/Hybrid speech mode (LBRR),
+            // introducing audible metallic distortion/warble on music.
+            let _ = enc.set_inband_fec(false);
+            let _ = enc.set_packet_loss_perc(0);
+            let _ = enc.set_vbr(true);
+            let _ = enc.set_vbr_constraint(false);
             Some(enc)
         };
 
@@ -711,8 +795,9 @@ pub fn spawn_pc_speaker_sender(
                     };
                     let mut peak = 0.0f32;
                     for s in &mut frame {
-                        *s *= gain;
-                        peak = peak.max(s.abs());
+                        let limited = soft_limit(*s * gain);
+                        *s = limited;
+                        peak = peak.max(limited.abs());
                     }
                     level_x1000.store((peak.min(1.0) * 1000.0) as u32, Ordering::Relaxed);
 
@@ -759,7 +844,7 @@ pub fn spawn_pc_speaker_sender(
                     }
                 }
             } else {
-                thread::sleep(Duration::from_millis(2));
+                thread::sleep(Duration::from_millis(1));
             }
         }
         drop(stream);
@@ -781,11 +866,12 @@ mod packet_v2_tests {
         let studio = AudioQualityProfile::from_name(Some("studio"));
         assert!(!studio.is_lossless_pcm);
         assert_eq!(studio.bitrate_bps, 510_000);
-        assert_eq!(studio.packet_loss_perc, 10);
+        assert_eq!(studio.packet_loss_perc, 0);
 
         let ll = AudioQualityProfile::from_name(Some("low_latency"));
         assert_eq!(ll.frame_frames, 240);
         assert_eq!(ll.bitrate_bps, 384_000);
+        assert_eq!(ll.packet_loss_perc, 0);
     }
 
     #[test]
@@ -803,8 +889,50 @@ mod packet_v2_tests {
         let s3 = i16::from_le_bytes([buf[17], buf[18]]);
         let s4 = i16::from_le_bytes([buf[19], buf[20]]);
         assert_eq!(s0, 0);
-        assert_eq!(s3, 32767);
-        assert_eq!(s4, -32767);
+        assert!(s3 >= 32000, "expected soft-limited positive peak below full-scale, got {s3}");
+        assert!(s3 < 32767, "expected soft-limit headroom under clipping, got {s3}");
+        assert!(s4 <= -32000, "expected soft-limited negative peak above full-scale, got {s4}");
+        assert!(s4 > -32767, "expected soft-limit headroom under clipping, got {s4}");
+    }
+
+    #[test]
+    fn soft_limit_is_bit_exact_below_threshold_and_prevents_hard_clip() {
+        assert_eq!(soft_limit(0.0), 0.0);
+        assert_eq!(soft_limit(0.5), 0.5);
+        assert_eq!(soft_limit(-0.89), -0.89);
+        assert!(soft_limit(1.5) < 1.0 && soft_limit(1.5) > 0.90);
+        assert!(soft_limit(-1.5) > -1.0 && soft_limit(-1.5) < -0.90);
+    }
+
+    #[test]
+    fn hermite_resampler_keeps_continuous_phase_across_callbacks() {
+        let rb = HeapRb::<f32>::new(48_000 * 2);
+        let (mut prod, mut cons) = rb.split();
+        let mut resampler = Stereo48kResampler::new(2, 44_100);
+
+        let freq = 440.0f32;
+        let mut phase = 0usize;
+        for _ in 0..8 {
+            let mut chunk = Vec::with_capacity(441 * 2);
+            for _ in 0..441 {
+                let s = (2.0 * std::f32::consts::PI * freq * (phase as f32) / 44_100.0).sin() * 0.5;
+                chunk.push(s);
+                chunk.push(s);
+                phase += 1;
+            }
+            resampler.push_interleaved(&chunk, &mut prod);
+        }
+
+        let mut out = vec![0f32; cons.occupied_len()];
+        let read = cons.pop_slice(&mut out);
+        assert!(read > 7000, "expected ~80ms @ 48kHz stereo, got {read} samples");
+        // Verify smooth waveform with zero callback-boundary clicks after warmup
+        let mut max_step = 0.0f32;
+        for f in 16..(read / 2) {
+            let diff = (out[f * 2] - out[(f - 1) * 2]).abs();
+            max_step = max_step.max(diff);
+        }
+        assert!(max_step < 0.08, "unexpected discontinuity in resampled sine wave: max_step={max_step}");
     }
 
     #[test]
@@ -850,9 +978,10 @@ mod packet_v2_tests {
             enc.set_signal(Signal::Music).expect("set signal music");
             enc.set_bandwidth(Bandwidth::Fullband).expect("set fullband");
             enc.set_complexity(10).expect("set complexity 10");
-            enc.set_inband_fec(true).expect("set inband fec");
+            enc.set_inband_fec(false).expect("disable inband fec for pure CELT music");
             enc.set_packet_loss_perc(p.packet_loss_perc).expect("set loss perc");
-            enc.set_vbr(false).expect("set cbr");
+            enc.set_vbr(true).expect("set vbr");
+            enc.set_vbr_constraint(false).expect("unconstrained vbr");
 
             let frame_samples = p.frame_frames * CHANNELS;
             let input: Vec<f32> = (0..frame_samples)

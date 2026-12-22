@@ -47,6 +47,18 @@ Java_com_pulsebridge_audio_NativeBridge_setJitterBufferMs(JNIEnv* /*env*/, jobje
 }
 
 JNIEXPORT void JNICALL
+Java_com_pulsebridge_audio_NativeBridge_setOutputMode(JNIEnv* /*env*/, jobject /*thiz*/, jint mode) {
+    gEngine.setOutputMode(mode);
+}
+
+JNIEXPORT void JNICALL
+Java_com_pulsebridge_audio_NativeBridge_setActiveOutputIsBluetooth(
+    JNIEnv* /*env*/, jobject /*thiz*/, jboolean isBt
+) {
+    gEngine.setActiveOutputIsBluetooth(isBt == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
 Java_com_pulsebridge_audio_NativeBridge_setExternalOutputAllowed(
     JNIEnv* /*env*/, jobject /*thiz*/, jboolean allowed, jint deviceId
 ) {
@@ -96,6 +108,11 @@ Java_com_pulsebridge_audio_NativeBridge_getFecRecoveredPackets(JNIEnv* /*env*/, 
 JNIEXPORT jint JNICALL
 Java_com_pulsebridge_audio_NativeBridge_getReorderedPackets(JNIEnv* /*env*/, jobject /*thiz*/) {
     return gEngine.getReorderedPackets();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pulsebridge_audio_NativeBridge_getUnderrunCount(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.getUnderrunCount();
 }
 
 JNIEXPORT jint JNICALL

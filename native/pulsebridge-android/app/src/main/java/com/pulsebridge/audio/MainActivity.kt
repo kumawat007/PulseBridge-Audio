@@ -43,6 +43,7 @@ import kotlin.math.abs
 data class ReceiverConfig(
     val pcIp: String,
     val jitterMs: Int,
+    val outputMode: Int,
     val audioFocus: Boolean,
     val requireExternal: Boolean,
     val preferBluetooth: Boolean,
@@ -122,6 +123,7 @@ class MainActivity : ComponentActivity() {
                         action = AudioRelayService.ACTION_START
                         putExtra(AudioRelayService.EXTRA_PC_IP, cfg.pcIp)
                         putExtra(AudioRelayService.EXTRA_JITTER_MS, cfg.jitterMs)
+                        putExtra(AudioRelayService.EXTRA_OUTPUT_MODE, cfg.outputMode)
                         putExtra(AudioRelayService.EXTRA_AUDIO_FOCUS, cfg.audioFocus)
                         putExtra(AudioRelayService.EXTRA_REQUIRE_EXTERNAL, cfg.requireExternal)
                         putExtra(AudioRelayService.EXTRA_PREFER_BT, cfg.preferBluetooth)
@@ -274,7 +276,8 @@ fun PulseBridgeV2Screen(
     val sysMaxVol = remember { audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
 
     var pcIp by remember { mutableStateOf(prefs.getString("pc_ip", "") ?: "") }
-    var jitterMs by remember { mutableIntStateOf(prefs.getInt("jitter_ms", 25)) }
+    var jitterMs by remember { mutableIntStateOf(prefs.getInt("jitter_ms", 40)) }
+    var outputMode by remember { mutableIntStateOf(prefs.getInt("output_mode", 0)) }
     var audioFocus by remember { mutableStateOf(prefs.getBoolean("audio_focus", true)) }
     var requireExternal by remember { mutableStateOf(prefs.getBoolean("require_external", true)) }
     var preferBluetooth by remember { mutableStateOf(prefs.getBoolean("prefer_bt", true)) }
@@ -294,6 +297,7 @@ fun PulseBridgeV2Screen(
     var lostPackets by remember { mutableIntStateOf(0) }
     var fecRecovered by remember { mutableIntStateOf(0) }
     var reorderedPackets by remember { mutableIntStateOf(0) }
+    var underrunCount by remember { mutableIntStateOf(0) }
     var codecLabel by remember { mutableStateOf("Waiting") }
     var apiLabel by remember { mutableStateOf("AAudio") }
     var formatLabel by remember { mutableStateOf("Float32") }
@@ -303,10 +307,11 @@ fun PulseBridgeV2Screen(
     var routedLabel by remember { mutableStateOf(AudioRelayService.activeRoutedDeviceLabel) }
     var validationError by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(pcIp, jitterMs, audioFocus, requireExternal, preferBluetooth, pcVolumePct, winRemoteVolume) {
+    LaunchedEffect(pcIp, jitterMs, outputMode, audioFocus, requireExternal, preferBluetooth, pcVolumePct, winRemoteVolume) {
         prefs.edit()
             .putString("pc_ip", pcIp)
             .putInt("jitter_ms", jitterMs)
+            .putInt("output_mode", outputMode)
             .putBoolean("audio_focus", audioFocus)
             .putBoolean("require_external", requireExternal)
             .putBoolean("prefer_bt", preferBluetooth)
@@ -330,6 +335,7 @@ fun PulseBridgeV2Screen(
             lostPackets = if (running) NativeBridge.getLostPackets() else 0
             fecRecovered = if (running) NativeBridge.getFecRecoveredPackets() else 0
             reorderedPackets = if (running) NativeBridge.getReorderedPackets() else 0
+            underrunCount = if (running) NativeBridge.getUnderrunCount() else 0
             codecLabel = when (if (running) NativeBridge.getActiveCodecCode() else 0) {
                 1 -> "Opus HD+"
                 2 -> "Lossless PCM16"
@@ -381,7 +387,7 @@ fun PulseBridgeV2Screen(
                     shape = RoundedCornerShape(999.dp)
                 ) {
                     Text(
-                        text = "v2.0.2",
+                        text = "v2.1.0",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color(0xFF065F46),
@@ -496,7 +502,7 @@ fun PulseBridgeV2Screen(
                                     )
                                 }
                                 Text(
-                                    text = "Buf: ${bufferMs}ms · xRuns: $xRunCount · RX: $rxPackets · FEC: $fecRecovered · Reorder: $reorderedPackets · Lost: $lostPackets",
+                                    text = "Buf: ${bufferMs}ms · xRuns: $xRunCount · Underrun: $underrunCount · RX: $rxPackets · Reorder: $reorderedPackets · Lost: $lostPackets",
                                     fontSize = 10.sp,
                                     color = textSecondary
                                 )
@@ -506,7 +512,7 @@ fun PulseBridgeV2Screen(
                 }
             }
 
-            // Latency / Stability Presets
+            // Latency / Stability & Audio Output Path Card
             Surface(
                 color = Color.White,
                 border = cardBorder,
@@ -514,12 +520,12 @@ fun PulseBridgeV2Screen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Realtime Latency Preset (Oboe Auto-Tuned)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = textPrimary)
+                    Text("Jitter Buffer Preset (30–50ms Recommended for Wi-Fi)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = textPrimary)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(
-                            15 to "15ms\nUltra-Low",
-                            25 to "25ms\nHD+ TWS",
-                            45 to "45ms\nStable Wi-Fi"
+                            20 to "20ms\nUltra-Low",
+                            40 to "40ms\nHD+ TWS",
+                            65 to "65ms\nZero-Crackle"
                         ).forEach { (ms, label) ->
                             val selected = jitterMs == ms
                             Surface(
@@ -541,6 +547,37 @@ fun PulseBridgeV2Screen(
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                         color = if (selected) Color(0xFF065F46) else textSecondary,
                                         lineHeight = 14.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Text("Android Audio Output (Fixes OEM Crackle / Static)", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = textPrimary)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            0 to "Auto\nBT Safe",
+                            1 to "Safe\nOpenSL ES",
+                            2 to "Low-Lat\nWired"
+                        ).forEach { (modeId, label) ->
+                            val selected = outputMode == modeId
+                            Surface(
+                                color = if (selected) Color(0xFFE0F2FE) else Color(0xFFF8FAFC),
+                                border = BorderStroke(1.dp, if (selected) accentBlue else Color(0xFFE2E8F0)),
+                                shape = RoundedCornerShape(9.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable {
+                                        outputMode = modeId
+                                        NativeBridge.setOutputMode(modeId)
+                                    }
+                            ) {
+                                Box(modifier = Modifier.padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) Color(0xFF0369A1) else textSecondary,
+                                        lineHeight = 13.sp
                                     )
                                 }
                             }
@@ -777,6 +814,7 @@ fun PulseBridgeV2Screen(
                             ReceiverConfig(
                                 pcIp = target,
                                 jitterMs = jitterMs,
+                                outputMode = outputMode,
                                 audioFocus = audioFocus,
                                 requireExternal = requireExternal,
                                 preferBluetooth = preferBluetooth,

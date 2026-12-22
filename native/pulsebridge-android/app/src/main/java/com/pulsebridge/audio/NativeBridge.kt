@@ -12,6 +12,8 @@ object NativeBridge {
     external fun setMuted(muted: Boolean)
     external fun setVolume(volumePct: Int)
     external fun setJitterBufferMs(ms: Int)
+    external fun setOutputMode(mode: Int) // 0=Auto (BT Safe/Wired LL), 1=Safe (OpenSL ES), 2=Low-Latency
+    external fun setActiveOutputIsBluetooth(isBt: Boolean)
     external fun setExternalOutputAllowed(allowed: Boolean, deviceId: Int)
     external fun requestLatencyReset()
     external fun requestStreamRestart()
@@ -23,6 +25,7 @@ object NativeBridge {
     external fun getLostPackets(): Int
     external fun getFecRecoveredPackets(): Int
     external fun getReorderedPackets(): Int
+    external fun getUnderrunCount(): Int
     external fun getActiveCodecCode(): Int     // 0=Waiting, 1=Opus HD+, 2=Lossless PCM16
     external fun getStreamSampleRate(): Int
     external fun getStreamBurstFrames(): Int

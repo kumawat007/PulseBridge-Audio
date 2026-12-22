@@ -32,12 +32,12 @@
 
 ---
 
-## Why v2.0.2 Is Built for Personal Wi-Fi
+## Why v2.1.0 Sounds Studio-Clean (Zero-Noise Engine)
 
-- **True Native Google Oboe 1.9.3 (`AAudio`, `Float32`)** — Feeds 32-bit float audio straight into Android's mixer with **zero extra quantization**, `SpatializationBehavior::Never` (clean un-smeared stereo), and dynamic **`LatencyTuner`**.
-- **Lossless PCM16 (`0ms` Codec Delay) + HD+ Opus Studio (`510 kbps` Music)** — Full 20 kHz stereo bandwidth, complexity 10, **32-slot UDP packet reorder buffer**, and **real Opus In-Band FEC (`decode_fec = 1`)** to eliminate Wi-Fi clicks and pops.
-- **Best-Effort DSCP EF (`0xB8`) Wi-Fi Priority** — Requests low-delay router scheduling on outgoing UDP packets *(honored by Android/routers; Windows requires `DisableUserTOSSetting=0` if you want OS-level DSCP marking)*.
-- **Strict CSP & Private Wi-Fi Session Lock** — Zero inline JS/CSS in Windows UI (strict `script-src 'self'; style-src 'self'`), scoped firewall (`Private/Domain` + UDP `59150,5353` only on `Public`), incoming PC/phone UDP locked to private LAN / Tailscale IPs and your paired device, and Android `allowBackup="false"`.
+- **Pure CELT Music Opus (`510 kbps` VBR) + Lossless PCM16:** Fixed `libopus` `FEC=1` forcing music down into speech-mode SILK/LBRR distortion — now pure 20 kHz stereo CELT with complexity 10 and zero metallic warble.
+- **Click-Free Hermite DSP & Gentle Clock-Drift Lock:** Replaced linear resampling and sudden step-jumps with **4-point Hermite cubic interpolation**, **±15 ms deadband**, **±1 cent smoothed drift**, **1.33 ms cosine fade-out/in** on underruns/trims, and **Windows 1 ms timer pacing** (`timeBeginPeriod(1)`) + **continuous-phase PC resampler** + **soft-limiter** before encoding.
+- **AudioRelay-Inspired Bluetooth Safe Output:** Auto-uses `AAudio` safe buffer (`burst×4`, `≥40ms` floor) on Bluetooth TWS instead of glitchy low-latency fast-paths, plus a 1-tap **`Safe (OpenSL ES)`** toggle to kill OEM crackle/static on Xiaomi, Infinix, and Samsung phones.
+- **Best-Effort DSCP EF (`0xB8`) + Strict CSP & Private Wi-Fi Lock:** Zero inline JS/CSS in Windows UI (`script-src 'self'; style-src 'self'`), scoped firewall (`Private/Domain` + UDP `59150,5353` only on `Public`), LAN/Tailscale session IP lock, and Android `allowBackup="false"`.
 - **TWS Earbud Polish** — Always stays in **HD Stereo A2DP / LE Audio** (zero mic permission), auto-recovers after earbud disconnect/reconnect, supports earbud touch Pause/Play without dropping the stream, and soft-limits volume up to `200%`.
 
 ---
@@ -53,7 +53,7 @@ PulseBridge Wi-Fi adds only **~15–25 ms**. Total wireless delay depends on the
 | **AAC (Android TWS)** | ~130–200 ms |
 | **SBC (Standard BT)** | ~150–250 ms |
 
-*(For near-instant ~20–40 ms latency, plug wired/USB-C headphones into your phone with `15ms Ultra-Low` preset + `Lossless PCM16` on 5GHz Wi-Fi or USB tethering.)*
+*(For near-instant ~20–40 ms latency, plug wired/USB-C headphones into your phone with `20ms Ultra-Low` preset + `Low-Lat Wired` output + `Lossless PCM16` on 5GHz Wi-Fi or USB tethering.)*
 
 ---
 

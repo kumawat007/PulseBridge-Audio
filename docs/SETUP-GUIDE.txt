@@ -1,4 +1,4 @@
-PulseBridge Audio v2.0.2 — Pure PC to Bluetooth TWS (Personal Wi-Fi Hardened)
+PulseBridge Audio v2.1.0 — Studio-Clean Zero-Noise PC to Bluetooth TWS
 ====================================================================================
 
 Files in this release:
@@ -31,7 +31,8 @@ Files in this release:
 2) Connect your Bluetooth TWS earbuds (or wired/USB-C headphones).
 3) Open PulseBridge v2 HD+ -> Tap "Fix Background Run" -> Allow Unrestricted Battery.
    (On Infinix / Xiaomi / Realme, also enable Auto-start in Phone Master / Battery.)
-4) Tap your PC's Wi-Fi IP -> Select preset (25ms HD+ TWS recommended) -> Connect & Start.
+4) Tap your PC's Wi-Fi IP -> Select preset (40ms HD+ TWS recommended; 65ms Zero-Crackle on busy 2.4GHz) -> Connect & Start.
+   If you hear crackle/static on your phone brand (Infinix/Xiaomi/Samsung), switch Output Mode to "Safe OpenSL ES".
 5) Use PC Audio Volume (0%-200% soft-limited), Windows PC Bridge Vol (remote 0%-150%),
    and Phone Media Volume independently. Toggle Vol Buttons between PC Audio & Phone Media.
 

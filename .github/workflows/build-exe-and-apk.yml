@@ -164,11 +164,12 @@ jobs:
             - **`SETUP-GUIDE.txt`** — Quick setup guide
             - **`SHA256SUMS.txt`** — Verify file integrity (SHA-256)
 
-            ### What's New in v2.0.2 (Critical Windows EXE Fix)
-            - **Fixed dead buttons & sliders in Windows v2.0.1 EXE:** Tauri v2 auto-injects CSP nonces/hashes when `csp` is set, which caused WebView2 to ignore `'unsafe-inline'` and block inline `onclick` / `oninput` / `style="..."`. Moved all Windows UI styles & scripts into external `styles.css` and `app.js` with `addEventListener` and strict `script-src 'self'; style-src 'self'` (zero CSP errors!)
-            - **Fixed Home Wi-Fi Firewall blocking:** Scoped Public profile rule to **only** PulseBridge's LAN-locked UDP `59150,5353` (plus full access on Private/Domain), so Home Wi-Fi works out of the box even when Windows defaults Wi-Fi to `Public`
-            - **Input validation & Opus verification:** Invalid typed Phone IP now shows a clear error instead of silently stalling; added live Opus encode/decode round-trip unit tests for all 4 quality profiles (`studio`, `low_latency`, `stable`, `lossless`)
-            - *(Includes everything from v2.0.0/v2.0.1: Google Oboe 1.9.3 `Float32`, `LatencyTuner`, `SpatializationBehavior::Never`, Lossless PCM16, Opus Studio `510 kbps` + In-Band FEC, 32-slot UDP reorder buffer, RFC 1918/Tailscale session IP lock, Android `allowBackup="false"`, zero Shizuku / Developer Mode / mic permission.)*
+            ### What's New in v2.1.0 (Zero-Noise Studio Engine — AudioRelay Deep-Analysis Upgrade)
+            - **Eliminated Opus music distortion:** Disabled `libopus` `inband_fec=1` in pure Music mode (which forced CELT music down into SILK/Hybrid speech mode and injected LBRR distortion) and removed bogus `decode_fec=1` calls on CELT packets. Now pure **Fullband CELT Music VBR (`510 kbps`, complexity 10)** + Lossless PCM16!
+            - **Eliminated pops, clicks & warble:** Added **4-point Hermite cubic interpolation**, **±15 ms deadband** + **±1 cent smoothed drift**, **1.33 ms cosine fade-out/fade-in** on underruns and stall trims (instead of freezing DC then slamming to zero), **persistent-phase Windows resampler** (kills 100 Hz buzz on non-48 kHz devices), **Windows 1 ms timer pacing** (`timeBeginPeriod(1)`), and **Windows soft-limiter + rounded PCM16** (stops clipping at Bridge Gain > 100%)
+            - **Bluetooth TWS & OEM anti-crackle output path:** `Auto BT Safe` opens Bluetooth with `PerformanceMode::None` + `burst×4` (`≥40 ms` floor) instead of glitchy low-latency fast-paths, plus a 1-tap **`Safe OpenSL ES`** mode (matching AudioRelay's Xiaomi/Infinix/Samsung static fix) and **`20ms / 40ms / 65ms`** jitter presets
+            - **Honest live telemetry:** Added real `Underrun` counter alongside `xRuns`, `RX`, `Reorder`, and `Lost`, plus adaptive reorder wait timeout so late packets aren't falsely treated as lost
+            - *(Includes all v2.0.2 fixes: strict CSP external `styles.css`/`app.js`, scoped Private/Domain + Public UDP `59150,5353` firewall, IP session lock, `allowBackup="false"`, zero Shizuku / Developer Mode / mic permission.)*
 
             ### Setup Tip
             Works out of the box on Home Wi-Fi — setting Windows Wi-Fi to **Private** is still recommended.

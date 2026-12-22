@@ -71,8 +71,10 @@ class AudioRelayService : Service() {
         val pcIp = (intent?.getStringExtra(EXTRA_PC_IP) ?: prefs.getString("pc_ip", "")).orEmpty().trim()
         val controlPort = intent?.getIntExtra(EXTRA_CONTROL_PORT, 59150) ?: 59150
         val speakerPort = intent?.getIntExtra(EXTRA_SPEAKER_PORT, 59151) ?: 59151
-        val jitterMs = (intent?.getIntExtra(EXTRA_JITTER_MS, prefs.getInt("jitter_ms", 25))
-            ?: prefs.getInt("jitter_ms", 25)).coerceIn(10, 80)
+        val jitterMs = (intent?.getIntExtra(EXTRA_JITTER_MS, prefs.getInt("jitter_ms", 40))
+            ?: prefs.getInt("jitter_ms", 40)).coerceIn(15, 100)
+        val outputMode = (intent?.getIntExtra(EXTRA_OUTPUT_MODE, prefs.getInt("output_mode", 0))
+            ?: prefs.getInt("output_mode", 0)).coerceIn(0, 2)
         val useAudioFocus = intent?.getBooleanExtra(EXTRA_AUDIO_FOCUS, prefs.getBoolean("audio_focus", true))
             ?: prefs.getBoolean("audio_focus", true)
         requireExternalOutput = intent?.getBooleanExtra(EXTRA_REQUIRE_EXTERNAL, prefs.getBoolean("require_external", true))
@@ -115,6 +117,7 @@ class AudioRelayService : Service() {
         }
 
         startExternalAudioGate()
+        NativeBridge.setOutputMode(outputMode)
         NativeBridge.setJitterBufferMs(jitterMs)
         NativeBridge.setVolume(pcVolumePct)
         NativeBridge.setMuted(pcMuted)
@@ -174,7 +177,9 @@ class AudioRelayService : Service() {
 
         val allowed = !requireExternalOutput || (status?.isConnected == true)
         // Steer explicitly only when Bluetooth is connected; otherwise let Android pick active headset natively
-        val explicitId = if (targetDev != null && status?.hasBluetooth == true) targetDev.id else 0
+        val isBt = status?.hasBluetooth == true
+        val explicitId = if (targetDev != null && isBt) targetDev.id else 0
+        NativeBridge.setActiveOutputIsBluetooth(isBt)
         NativeBridge.setExternalOutputAllowed(allowed, explicitId)
 
         activeRoutedDeviceLabel = when {
@@ -409,6 +414,7 @@ class AudioRelayService : Service() {
         const val EXTRA_CONTROL_PORT = "control_port"
         const val EXTRA_SPEAKER_PORT = "speaker_port"
         const val EXTRA_JITTER_MS = "jitter_ms"
+        const val EXTRA_OUTPUT_MODE = "output_mode"
         const val EXTRA_AUDIO_FOCUS = "audio_focus"
         const val EXTRA_REQUIRE_EXTERNAL = "require_external"
         const val EXTRA_PREFER_BT = "prefer_bt"
