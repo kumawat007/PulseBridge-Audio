@@ -3,88 +3,107 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PulseBridge v2 HD+</title>
+  <title>PulseBridge</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <h1>PulseBridge v2 HD+</h1>
-  <p id="status">Pure PC Audio → Phone Bluetooth TWS (No Shizuku · No Dev Mode)</p>
-
-  <div class="card">
-    <div class="badge-row">
-      <span class="pill-green">Final Studio Engine · ARQ + MMCSS</span>
-      <span class="ver-tag">v2.2.0</span>
+  <header class="top">
+    <div>
+      <h1>PulseBridge</h1>
+      <p id="status" class="subtitle">Send PC sound to your phone's earbuds</p>
     </div>
+    <span class="ver-tag">v3.0</span>
+  </header>
 
-    <div class="ip-pill">
-      <span id="pc-ip-pill">PC Wi-Fi IP: Finding...</span>
-      <button id="copy-ip-btn" type="button" class="icon-btn copy-btn">Copy</button>
-    </div>
-
-    <div class="field-block">
-      <label for="quality">Audio Quality Profile</label>
-      <select id="quality">
-        <option value="studio" selected>HD+ Opus Studio (510 kbps Pure Music · 10ms · Best for TWS)</option>
-        <option value="lossless">Lossless PCM16 (48kHz Stereo · 0ms Codec · 5GHz Wi-Fi / USB)</option>
-        <option value="low_latency">Ultra-Low Opus (384 kbps Pure Music · 5ms · Gaming / Video)</option>
-        <option value="stable">Balanced Wi-Fi (320 kbps Pure Music · 20ms · Anti-Crackle)</option>
-      </select>
-    </div>
-
-    <div class="field-block">
-      <label for="playback-dev">PC Audio Source (sent to phone)</label>
-      <div class="src-row">
-        <select id="playback-dev"></select>
-        <button id="refresh-dev-btn" type="button" class="icon-btn" title="Refresh devices">↻</button>
+  <main class="stack">
+    <section class="card hero-card">
+      <div class="live-row">
+        <span id="state-dot" class="dot idle"></span>
+        <span id="peer-state" class="state-text">Ready to connect</span>
       </div>
-    </div>
 
-    <label class="check-row" for="silence-pc">
-      <input id="silence-pc" type="checkbox" checked />
-      <div>
-        <div class="check-title">Silence PC Monitor Speakers</div>
-        <div id="silence-sub" class="check-sub">Uses VB-Audio Virtual Cable while streaming, restores your PC speakers on Stop</div>
+      <div class="code-box">
+        <div>
+          <div class="code-label">Type this code in your phone app</div>
+          <div id="pc-ip-pill" class="code-value">Finding Wi-Fi...</div>
+        </div>
+        <button id="copy-ip-btn" type="button" class="copy-btn">Copy</button>
       </div>
-    </label>
-    <label class="check-row" for="auto-start">
-      <input id="auto-start" type="checkbox" />
-      <div>
-        <div class="check-title">Auto-Start Audio on App Launch</div>
-        <div class="check-sub">Automatically begins streaming when Windows PulseBridge opens</div>
+
+      <label class="toggle-row" for="silence-pc">
+        <input id="silence-pc" type="checkbox" checked />
+        <div>
+          <div class="toggle-title">Mute PC speakers while streaming</div>
+          <div id="silence-sub" class="toggle-sub">Sound plays only in your earbuds</div>
+        </div>
+      </label>
+
+      <div id="route-pill" class="info-pill hidden"></div>
+      <div id="err-box" class="err-box hidden"></div>
+    </section>
+
+    <section class="card">
+      <div class="vol-head">
+        <span class="vol-title">PC Sound</span>
+        <span id="vol-pct" class="vol-badge">100%</span>
       </div>
-    </label>
-    <div id="route-pill" class="route-pill hidden"></div>
+      <progress id="level" class="level-bar" max="100" value="0"></progress>
+      <div class="vol-controls">
+        <input id="vol" type="range" min="0" max="150" value="100" aria-label="PC sound volume" />
+        <button id="mute-btn" type="button" class="mute-btn">Mute</button>
+      </div>
+    </section>
 
-    <div class="field-block">
-      <label for="phone-ip">Phone IP (optional — auto-detected when phone connects)</label>
-      <input id="phone-ip" type="text" placeholder="Auto-detect, or type phone IP (e.g. 192.168.1.10)" />
-    </div>
-    <div id="err-box" class="err-box hidden"></div>
-  </div>
+    <details class="card settings-drawer">
+      <summary>More Settings (Optional)</summary>
+      <div class="drawer-body">
+        <div class="field-block">
+          <label for="quality">Sound Quality</label>
+          <select id="quality">
+            <option value="stable" selected>Smooth Earbuds (Recommended · Best on Wi-Fi)</option>
+            <option value="studio">HD Studio (Best Quality · 5GHz Wi-Fi)</option>
+            <option value="lossless">Lossless (Uncompressed · Strong 5GHz / USB)</option>
+            <option value="low_latency">Fast Gaming (Shortest Delay)</option>
+          </select>
+        </div>
 
-  <div class="card">
-    <div class="meter-head">
-      <span>Audio Activity</span>
-      <span id="peer-state">Idle</span>
-    </div>
-    <progress id="level" class="level-bar" max="100" value="0"></progress>
-    <div class="stats">
-      <span id="tx-stats">Sent to phone: 0 pkts</span>
-      <span id="lock-stats">Wi-Fi Lock: Ready</span>
-    </div>
-    <div class="row">
-      <span class="vol-label">Bridge Gain (<span id="vol-pct">100%</span>)</span>
-      <input id="vol" type="range" min="0" max="200" value="100" />
-      <button id="mute-btn" type="button" class="mute-btn">Mute</button>
-    </div>
-    <div class="row">
-      <span class="vol-label">Win Master (<span id="win-vol-pct">--</span>)</span>
-      <input id="win-vol" type="range" min="0" max="100" value="100" />
-    </div>
-    <div class="hint-line">Best on Home / Private Wi-Fi · UDP locked strictly to your paired LAN phone</div>
-  </div>
+        <div class="field-block">
+          <label for="playback-dev">PC Audio Source</label>
+          <div class="src-row">
+            <select id="playback-dev"></select>
+            <button id="refresh-dev-btn" type="button" class="icon-btn" title="Refresh audio devices">↻</button>
+          </div>
+        </div>
 
-  <button id="go-btn" type="button" class="primary">Start Audio</button>
+        <div class="field-block">
+          <label for="phone-ip">Phone Wi-Fi IP (Optional — auto-detected)</label>
+          <input id="phone-ip" type="text" placeholder="Leave blank to connect automatically" />
+        </div>
+
+        <div class="field-block">
+          <div class="mini-head">
+            <label for="win-vol">Windows Master Volume</label>
+            <span id="win-vol-pct">--</span>
+          </div>
+          <input id="win-vol" type="range" min="0" max="100" value="100" />
+        </div>
+
+        <label class="toggle-row compact" for="auto-start">
+          <input id="auto-start" type="checkbox" />
+          <div>
+            <div class="toggle-title">Start automatically when app opens</div>
+          </div>
+        </label>
+
+        <div class="stats">
+          <span id="tx-stats">Packets sent: 0</span>
+          <span id="lock-stats">Not connected</span>
+        </div>
+      </div>
+    </details>
+  </main>
+
+  <button id="go-btn" type="button" class="primary">Start</button>
 
   <script src="app.js"></script>
 </body>

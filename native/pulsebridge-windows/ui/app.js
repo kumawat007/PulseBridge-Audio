@@ -2,7 +2,7 @@
   'use strict';
 
   const invoke = window.__TAURI__?.core?.invoke;
-  const VALID_QUALITIES = new Set(['studio', 'lossless', 'low_latency', 'stable']);
+  const VALID_QUALITIES = new Set(['stable', 'studio', 'lossless', 'low_latency']);
   const mode = 'speaker';
 
   let active = false;
@@ -12,6 +12,7 @@
 
   const el = {
     status: document.getElementById('status'),
+    stateDot: document.getElementById('state-dot'),
     pcIpPill: document.getElementById('pc-ip-pill'),
     copyIpBtn: document.getElementById('copy-ip-btn'),
     quality: document.getElementById('quality'),
@@ -45,25 +46,29 @@
     }
   }
 
-  function resetStatusText() {
-    el.status.textContent = 'Pure PC Audio → Phone Bluetooth TWS (No Shizuku · No Dev Mode)';
+  function setDot(state) {
+    el.stateDot.classList.remove('idle', 'waiting', 'live');
+    el.stateDot.classList.add(state);
   }
 
   function setRunningUi(isRunning) {
     active = isRunning;
     if (isRunning) {
-      el.goBtn.textContent = 'Stop Audio';
+      el.goBtn.textContent = 'Stop';
       el.goBtn.classList.add('stop');
     } else {
-      el.goBtn.textContent = 'Start Audio';
+      el.goBtn.textContent = 'Start';
       el.goBtn.classList.remove('stop');
+      setDot('idle');
+      el.peerState.textContent = 'Ready to connect';
+      el.status.textContent = "Send PC sound to your phone's earbuds";
     }
   }
 
   function savePrefs() {
     try {
-      const q = VALID_QUALITIES.has(el.quality.value) ? el.quality.value : 'studio';
-      localStorage.setItem('pb_quality', q);
+      const q = VALID_QUALITIES.has(el.quality.value) ? el.quality.value : 'stable';
+      localStorage.setItem('pb_quality_v3', q);
       localStorage.setItem('pb_silence_pc', el.silencePc.checked ? '1' : '0');
       localStorage.setItem('pb_auto_start', el.autoStart.checked ? '1' : '0');
       localStorage.setItem('pb_phone_ip', el.phoneIp.value || '');
@@ -73,9 +78,11 @@
 
   function restorePrefs() {
     try {
-      const savedQuality = localStorage.getItem('pb_quality');
+      const savedQuality = localStorage.getItem('pb_quality_v3');
       if (savedQuality && VALID_QUALITIES.has(savedQuality)) {
         el.quality.value = savedQuality;
+      } else {
+        el.quality.value = 'stable'; // Best smooth default for Bluetooth TWS over Wi-Fi
       }
       const savedSilence = localStorage.getItem('pb_silence_pc');
       if (savedSilence !== null) {
@@ -91,7 +98,7 @@
       }
       const savedVol = localStorage.getItem('pb_bridge_vol');
       if (savedVol !== null && savedVol !== '' && !Number.isNaN(Number(savedVol))) {
-        const clamped = Math.max(0, Math.min(200, Math.round(Number(savedVol))));
+        const clamped = Math.max(0, Math.min(150, Math.round(Number(savedVol))));
         el.vol.value = String(clamped);
         el.volPct.textContent = `${clamped}%`;
         if (invoke) {
@@ -104,7 +111,7 @@
   function copyPcIp() {
     if (!currentPcIp || !navigator.clipboard) return;
     navigator.clipboard.writeText(currentPcIp).then(() => {
-      el.copyIpBtn.textContent = 'Copied';
+      el.copyIpBtn.textContent = 'Copied!';
       setTimeout(() => {
         el.copyIpBtn.textContent = 'Copy';
       }, 1200);
@@ -113,7 +120,7 @@
 
   async function loadDevices() {
     if (!invoke) {
-      showError('Tauri desktop bridge unavailable.');
+      showError('Desktop audio bridge unavailable.');
       return;
     }
     try {
@@ -130,17 +137,17 @@
       } else {
         const opt = document.createElement('option');
         opt.value = '';
-        opt.textContent = 'Windows Default Playback';
+        opt.textContent = 'Default PC Sound';
         el.playbackDev.appendChild(opt);
       }
     } catch (err) {
-      showError(typeof err === 'string' ? err : (err?.message || 'Failed to load audio devices'));
+      showError(typeof err === 'string' ? err : (err?.message || 'Could not load PC audio devices'));
     }
   }
 
   async function toggleStart() {
     if (!invoke) {
-      showError('Tauri desktop bridge unavailable.');
+      showError('Desktop audio bridge unavailable.');
       return;
     }
     localUiError = '';
@@ -150,31 +157,30 @@
       try {
         const phoneIp = el.phoneIp.value.trim() || null;
         const playbackDevice = el.playbackDev.value || null;
-        const quality = VALID_QUALITIES.has(el.quality.value) ? el.quality.value : 'studio';
+        const quality = VALID_QUALITIES.has(el.quality.value) ? el.quality.value : 'stable';
         const silencePcSpeakers = el.silencePc.checked;
         await invoke('start_bridge', { mode, phoneIp, playbackDevice, quality, silencePcSpeakers });
         setRunningUi(true);
-        el.status.textContent = phoneIp
-          ? `Streaming HD+ audio to ${phoneIp}`
-          : 'Listening · Tap Connect & Start on your phone';
+        setDot('waiting');
+        el.peerState.textContent = phoneIp ? `Connecting to ${phoneIp}...` : 'Waiting for phone...';
+        el.status.textContent = 'Now tap Start Listening on your phone';
       } catch (err) {
-        const msg = typeof err === 'string' ? err : (err?.message || 'Unable to start audio');
+        const msg = typeof err === 'string' ? err : (err?.message || 'Could not start');
         localUiError = msg;
         showError(msg);
-        el.status.textContent = 'Start failed';
+        el.peerState.textContent = 'Could not start';
       }
     } else {
       try {
         await invoke('stop_bridge');
       } finally {
         setRunningUi(false);
-        resetStatusText();
       }
     }
   }
 
   function onBridgeVol() {
-    const val = Math.max(0, Math.min(200, Math.round(Number(el.vol.value) || 0)));
+    const val = Math.max(0, Math.min(150, Math.round(Number(el.vol.value) || 0)));
     el.volPct.textContent = `${val}%`;
     if (invoke) {
       invoke('set_volume', { volume: val }).catch(() => {});
@@ -196,6 +202,7 @@
       invoke('set_muted', { muted }).catch(() => {});
     }
     el.muteBtn.textContent = muted ? 'Unmute' : 'Mute';
+    el.muteBtn.classList.toggle('muted', muted);
   }
 
   async function pollStatus() {
@@ -206,46 +213,44 @@
 
       if (typeof s.connected === 'boolean' && s.connected !== active) {
         setRunningUi(s.connected);
-        if (!s.connected && !localUiError) {
-          resetStatusText();
-        }
       }
 
       if (s.local_ip) {
         currentPcIp = s.local_ip;
-        el.pcIpPill.textContent = `PC Wi-Fi IP: ${s.local_ip}`;
+        el.pcIpPill.textContent = s.local_ip;
       }
 
-      const lvl = Math.max(0, Math.min(100, Number(s.level) || 0));
-      el.level.value = lvl;
-      el.txStats.textContent = `Sent to phone: ${s.tx_packets || 0} pkts`;
+      el.level.value = Math.max(0, Math.min(100, Number(s.level) || 0));
+      el.txStats.textContent = `Packets sent: ${s.tx_packets || 0}`;
 
       const typedIp = el.phoneIp.value.trim();
-      if (s.detected_phone_ip) {
-        if (!typedIp) {
-          el.phoneIp.placeholder = `Auto-detected: ${s.detected_phone_ip}`;
-        }
-        el.peerState.textContent = `Phone: ${s.detected_phone_ip}`;
-        el.lockStats.textContent = `Locked: ${s.detected_phone_ip}`;
-        if (active) {
-          el.status.textContent = `Connected · Streaming to ${s.detected_phone_ip}`;
-        }
-      } else if (typedIp) {
-        el.peerState.textContent = active ? `Target: ${typedIp}` : 'Idle';
+      if (active && s.detected_phone_ip) {
+        setDot('live');
+        el.peerState.textContent = 'Connected to your phone';
+        el.lockStats.textContent = `Paired: ${s.detected_phone_ip}`;
+        el.status.textContent = 'Playing PC sound in your earbuds';
+      } else if (active && typedIp) {
+        setDot('waiting');
+        el.peerState.textContent = `Sending to ${typedIp}`;
         el.lockStats.textContent = `Pinned: ${typedIp}`;
+      } else if (active) {
+        setDot('waiting');
+        el.peerState.textContent = 'Waiting for phone...';
+        el.lockStats.textContent = 'Waiting';
       } else {
-        el.peerState.textContent = active ? 'Waiting for phone...' : 'Idle';
-        el.lockStats.textContent = active ? 'Wi-Fi Lock: Waiting' : 'Wi-Fi Lock: Ready';
+        setDot('idle');
+        el.peerState.textContent = 'Ready to connect';
+        el.lockStats.textContent = 'Not connected';
       }
 
       if (typeof s.virtual_cable_available === 'boolean') {
         el.silenceSub.textContent = s.virtual_cable_available
-          ? 'Uses VB-Audio Virtual Cable while streaming, restores your PC speakers on Stop'
-          : 'VB-Audio Virtual Cable not found — install VB-Cable to mute PC monitor speakers';
+          ? 'Sound plays only in your earbuds (restores speakers on Stop)'
+          : 'Install free VB-Cable to mute PC speakers automatically';
       }
 
-      if (s.route_note) {
-        el.routePill.textContent = s.route_note;
+      if (active && s.monitor_silenced) {
+        el.routePill.textContent = 'PC speakers muted — sound is going to your phone';
         el.routePill.classList.remove('hidden');
       } else {
         el.routePill.classList.add('hidden');
@@ -258,12 +263,13 @@
       }
 
       if (typeof s.volume_pct === 'number') {
-        if (document.activeElement !== el.vol) el.vol.value = String(s.volume_pct);
+        if (document.activeElement !== el.vol) el.vol.value = String(Math.min(150, s.volume_pct));
         el.volPct.textContent = `${s.volume_pct}%`;
       }
       if (typeof s.muted === 'boolean') {
         muted = s.muted;
         el.muteBtn.textContent = muted ? 'Unmute' : 'Mute';
+        el.muteBtn.classList.toggle('muted', muted);
       }
       if (typeof s.win_master_volume === 'number') {
         if (document.activeElement !== el.winVol) el.winVol.value = String(s.win_master_volume);
@@ -272,7 +278,6 @@
     } catch {}
   }
 
-  // Bind all handlers cleanly via addEventListener (strict CSP — zero inline handlers)
   el.copyIpBtn.addEventListener('click', copyPcIp);
   el.quality.addEventListener('change', savePrefs);
   el.refreshDevBtn.addEventListener('click', loadDevices);

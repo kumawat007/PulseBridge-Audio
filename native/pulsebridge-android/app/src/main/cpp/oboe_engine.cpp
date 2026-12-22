@@ -118,12 +118,10 @@ struct ReorderSlot {
 } // namespace
 
 /**
- * PulseBridge v2.1.0 — Studio-Clean Zero-Noise Oboe Engine
- * - Pure CELT music playback (zero forced SILK/LBRR speech downgrade or fake FEC corruption)
- * - 4-point Hermite cubic resampler + ultra-gentle smoothed drift (+/-1 cent max)
- * - Cosine fade-out/fade-in on underrun, re-prime, and stall trim (zero pops/clicks)
- * - Smart Bluetooth TWS Output Mode: Auto (BT Safe burst*4 / Wired LowLatency), Safe (OpenSL ES), Low-Latency
- * - Zero Shizuku, Zero Microphone, Zero Developer Mode, Zero Hidden APIs
+ * PulseBridge v3.0.0 — Simple, Low-Lag, Zero-Crackle Oboe Engine
+ * - Fixes MediaTek/Infinix 306ms AAudio buffer bloat (never multiplies large OEM bursts by 4!)
+ * - Matches prime/drift target strictly above callback numFrames + 15ms (eliminates cyclic underruns!)
+ * - Pure CELT music + 4-pt Hermite resampling + cosine fade-out/in + selective ARQ + Auto jitter
  */
 class PulseOboeEngine : public oboe::AudioStreamDataCallback,
                         public oboe::AudioStreamErrorCallback {
@@ -397,7 +395,12 @@ private:
         }
 
         const size_t jitterSamples = static_cast<size_t>(jitterMs_.load(std::memory_order_relaxed)) * 48 * kChannels;
-        const size_t maxBacklogSamples = jitterSamples + static_cast<size_t>(48 * 220 * kChannels);
+        // CRITICAL: Always keep prime & drift target safely above 1 full audio callback (numFrames)
+        // + 15ms headroom so large Bluetooth/OEM callbacks (e.g. 76ms on MediaTek) never drain the
+        // ring buffer on frame 1 (kills cyclic Underrun crackle!).
+        const size_t callbackHeadroom = static_cast<size_t>(numFrames) * kChannels + static_cast<size_t>(48 * 15 * kChannels);
+        const size_t targetSamples = std::max(jitterSamples, callbackHeadroom);
+        const size_t maxBacklogSamples = targetSamples + static_cast<size_t>(48 * 180 * kChannels);
         size_t avail = speakerRing_.available();
         if (avail > maxBacklogSamples) {
             pendingTrimFade_ = true;
@@ -416,7 +419,7 @@ private:
                 peak = std::max(peak, std::max(std::abs(l), std::abs(r)));
             }
             if (fadeGain_ <= 0.0001f) {
-                const size_t keepTarget = jitterSamples + static_cast<size_t>(48 * 20 * kChannels);
+                const size_t keepTarget = targetSamples + static_cast<size_t>(48 * 15 * kChannels);
                 float discard[kMaxFrameSamples];
                 while (speakerRing_.available() > keepTarget && speakerRing_.available() >= kMaxFrameSamples) {
                     if (speakerRing_.pop(discard, kMaxFrameSamples) == 0) break;
@@ -431,7 +434,7 @@ private:
         }
 
         if (!primed_) {
-            if (avail < jitterSamples) {
+            if (avail < targetSamples) {
                 // Smoothly finish fading any residual sample down to zero (holds hL_[1] matching Hermite t=0!)
                 for (int32_t f = 0; f < numFrames; ++f) {
                     fadeGain_ = std::max(0.0f, fadeGain_ - kFadeStep);
@@ -448,10 +451,10 @@ private:
             driftStep_ = 1.0;
         }
 
-        // Snapcast-style median-filtered clock-drift lock:
+        // Snapcast-style median-filtered clock-drift lock around targetSamples:
         // Ignore transient single-burst spikes; only slew up to +/-500 ppm (+/-0.86 cents)
         // when the 9-callback median buffer error exceeds the +/-15ms deadband.
-        const ssize_t rawError = static_cast<ssize_t>(avail) - static_cast<ssize_t>(jitterSamples);
+        const ssize_t rawError = static_cast<ssize_t>(avail) - static_cast<ssize_t>(targetSamples);
         errHist_[errHistIdx_] = rawError;
         errHistIdx_ = (errHistIdx_ + 1) % errHist_.size();
         if (errHistCount_ < errHist_.size()) ++errHistCount_;
@@ -532,8 +535,19 @@ private:
 
         const int32_t burst = candidate->getFramesPerBurst();
         if (burst > 0) {
-            const int32_t floorFrames = (minBurstMult >= 4) ? 1920 : 0; // >=40ms safe floor for BT TWS / Safe mode
-            const int32_t desired = std::max(burst * minBurstMult, floorFrames);
+            // CRITICAL FIX for 306ms delay on MediaTek/Infinix Bluetooth A2DP!
+            // Small bursts (4-20ms) get doubled up to a 30-50ms floor; large OEM bursts (>40ms)
+            // stay at 1-2 bursts capped strictly so burst*4 never bloats hardware delay to 300ms+.
+            int32_t desired = burst * minBurstMult;
+            if (minBurstMult >= 4) {
+                if (burst > 1920) {
+                    desired = burst; // Large OEM burst (e.g. 76ms on Infinix) -> keep 1x burst!
+                } else {
+                    desired = std::clamp<int32_t>(burst * 2, 1440, 2400); // 30-50ms safe floor
+                }
+            } else {
+                desired = std::min<int32_t>(desired, 1920); // cap low-latency at 40ms
+            }
             const int32_t cap = candidate->getBufferCapacityInFrames();
             candidate->setBufferSizeInFrames(cap > 0 ? std::min(desired, cap) : desired);
         }

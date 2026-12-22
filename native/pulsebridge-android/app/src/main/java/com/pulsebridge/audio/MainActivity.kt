@@ -23,12 +23,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -69,11 +71,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val prefs = getSharedPreferences(AudioRelayService.PREFS_NAME, Context.MODE_PRIVATE)
-        pcVolumeState.floatValue = prefs.getFloat("pc_volume_pct", 100f).coerceIn(0f, 200f)
+        pcVolumeState.floatValue = prefs.getFloat("pc_volume_pct", 100f).coerceIn(0f, 150f)
         hwVolKeyTargetState.value = prefs.getString("hw_vol_key_target", "pc") ?: "pc"
         batteryUnrestrictedState.value = isBatteryOptimizationIgnored()
 
-        // Only notification permission on Android 13+ (NO mic permission, NO Shizuku, NO Developer Mode!)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
@@ -98,13 +99,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            PulseBridgeV2Screen(
+            PulseBridgeScreen(
                 phoneIp = getLocalIpv4Address(),
                 externalStatus = extStatus,
                 isBatteryUnrestricted = batteryUnrestrictedState.value,
                 pcVolumePct = pcVolumeState.floatValue,
                 onPcVolumeChange = { next ->
-                    val clamped = next.coerceIn(0f, 200f)
+                    val clamped = next.coerceIn(0f, 150f)
                     pcVolumeState.floatValue = clamped
                     NativeBridge.setVolume(clamped.toInt())
                 },
@@ -159,7 +160,7 @@ class MainActivity : ComponentActivity() {
             name.startsWith("wlan") || name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("eth")
         }?.second
             ?: candidates.firstOrNull()?.second
-            ?: "Not on Wi-Fi"
+            ?: "No Wi-Fi"
     }
 
     @Suppress("DEPRECATION")
@@ -167,7 +168,7 @@ class MainActivity : ComponentActivity() {
         runCatching {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             if (multicastLock == null) {
-                multicastLock = wm.createMulticastLock("PulseBridgeV2::Mdns").apply {
+                multicastLock = wm.createMulticastLock("PulseBridge::Mdns").apply {
                     setReferenceCounted(false)
                     acquire()
                 }
@@ -222,7 +223,7 @@ class MainActivity : ComponentActivity() {
         ) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 val delta = if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) 5f else -5f
-                val next = (pcVolumeState.floatValue + delta).coerceIn(0f, 200f)
+                val next = (pcVolumeState.floatValue + delta).coerceIn(0f, 150f)
                 pcVolumeState.floatValue = next
                 NativeBridge.setVolume(next.toInt())
                 getSharedPreferences(AudioRelayService.PREFS_NAME, Context.MODE_PRIVATE)
@@ -250,7 +251,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun PulseBridgeV2Screen(
+fun PulseBridgeScreen(
     phoneIp: String,
     externalStatus: ExternalAudioStatus,
     isBatteryUnrestricted: Boolean,
@@ -263,10 +264,10 @@ fun PulseBridgeV2Screen(
     onStartAudio: (ReceiverConfig) -> Unit,
     onStopAudio: () -> Unit
 ) {
-    val bgCanvas = Color(0xFFF6F8FB)
+    val bgCanvas = Color(0xFFF3F6FB)
     val cardBorder = BorderStroke(1.dp, Color(0xFFE2E8F0))
     val textPrimary = Color(0xFF0F172A)
-    val textSecondary = Color(0xFF475569)
+    val textSecondary = Color(0xFF64748B)
     val accentBlue = Color(0xFF0284C7)
     val accentGreen = Color(0xFF059669)
 
@@ -276,7 +277,7 @@ fun PulseBridgeV2Screen(
     val sysMaxVol = remember { audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
 
     var pcIp by remember { mutableStateOf(prefs.getString("pc_ip", "") ?: "") }
-    var jitterMs by remember { mutableIntStateOf(prefs.getInt("jitter_ms", 0)) } // 0 = Auto-Full
+    var jitterMs by remember { mutableIntStateOf(prefs.getInt("jitter_ms", 0)) }
     var outputMode by remember { mutableIntStateOf(prefs.getInt("output_mode", 0)) }
     var audioFocus by remember { mutableStateOf(prefs.getBoolean("audio_focus", true)) }
     var requireExternal by remember { mutableStateOf(prefs.getBoolean("require_external", true)) }
@@ -287,6 +288,7 @@ fun PulseBridgeV2Screen(
         mutableFloatStateOf((audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC) * 100f / sysMaxVol).coerceIn(0f, 100f))
     }
     var draggingSysVol by remember { mutableStateOf(false) }
+    var showAdvanced by remember { mutableStateOf(false) }
 
     var foundPcName by remember { mutableStateOf<String?>(null) }
     var foundPcIp by remember { mutableStateOf<String?>(null) }
@@ -297,7 +299,6 @@ fun PulseBridgeV2Screen(
     var lostPackets by remember { mutableIntStateOf(0) }
     var arqRecovered by remember { mutableIntStateOf(0) }
     var effectiveJitterMs by remember { mutableIntStateOf(35) }
-    var reorderedPackets by remember { mutableIntStateOf(0) }
     var underrunCount by remember { mutableIntStateOf(0) }
     var codecLabel by remember { mutableStateOf("Waiting") }
     var apiLabel by remember { mutableStateOf("AAudio") }
@@ -305,7 +306,6 @@ fun PulseBridgeV2Screen(
     var streamSr by remember { mutableIntStateOf(48000) }
     var bufferMs by remember { mutableIntStateOf(0) }
     var xRunCount by remember { mutableIntStateOf(0) }
-    var routedLabel by remember { mutableStateOf(AudioRelayService.activeRoutedDeviceLabel) }
     var validationError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(pcIp, jitterMs, outputMode, audioFocus, requireExternal, preferBluetooth, pcVolumePct, winRemoteVolume) {
@@ -336,11 +336,10 @@ fun PulseBridgeV2Screen(
             lostPackets = if (running) NativeBridge.getLostPackets() else 0
             arqRecovered = if (running) NativeBridge.getArqRecoveredPackets() else 0
             effectiveJitterMs = if (running) NativeBridge.getEffectiveJitterMs() else 35
-            reorderedPackets = if (running) NativeBridge.getReorderedPackets() else 0
             underrunCount = if (running) NativeBridge.getUnderrunCount() else 0
             codecLabel = when (if (running) NativeBridge.getActiveCodecCode() else 0) {
                 1 -> "Opus HD+"
-                2 -> "Lossless PCM16"
+                2 -> "Lossless"
                 else -> "Waiting"
             }
             apiLabel = if (running && NativeBridge.getStreamApiCode() == 2) "OpenSL ES" else "AAudio"
@@ -349,7 +348,6 @@ fun PulseBridgeV2Screen(
             val bufFrames = if (running) NativeBridge.getStreamBufferFrames() else 0
             bufferMs = if (bufFrames > 0 && streamSr > 0) (bufFrames * 1000) / streamSr else 0
             xRunCount = if (running) NativeBridge.getStreamXRunCount() else 0
-            routedLabel = AudioRelayService.activeRoutedDeviceLabel
             if (!draggingSysVol) {
                 sysMediaPct = (audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC) * 100f / sysMaxVol).coerceIn(0f, 100f)
             }
@@ -361,96 +359,118 @@ fun PulseBridgeV2Screen(
         modifier = Modifier
             .fillMaxSize()
             .background(bgCanvas)
-            .padding(18.dp),
+            .padding(20.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         Column(
             modifier = Modifier
                 .weight(1f)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.Top
             ) {
                 Column {
-                    Text("PulseBridge v2 HD+", fontSize = 23.sp, fontWeight = FontWeight.Bold, color = textPrimary)
+                    Text("PulseBridge", fontSize = 26.sp, fontWeight = FontWeight.ExtraBold, color = textPrimary)
                     Text(
-                        text = if (isConnected) "Live · $routedLabel" else "PC Audio → Bluetooth TWS (No Shizuku · No Dev Mode)",
-                        fontSize = 12.sp,
-                        color = if (isConnected) accentGreen else textSecondary
+                        text = when {
+                            isConnected && rxPackets > 0 -> "Playing PC sound in your earbuds"
+                            isConnected -> "Waiting for PC sound..."
+                            else -> "PC sound in your Bluetooth earbuds"
+                        },
+                        fontSize = 13.sp,
+                        color = if (isConnected && rxPackets > 0) accentGreen else textSecondary
                     )
                 }
                 Surface(
-                    color = Color(0xFFECFDF5),
-                    border = BorderStroke(1.dp, Color(0xFFA7F3D0)),
+                    color = Color(0xFFD1FAE5),
                     shape = RoundedCornerShape(999.dp)
                 ) {
                     Text(
-                        text = "v2.2.0",
+                        text = "v3.0",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color(0xFF065F46),
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
             }
 
-            // Connected TWS / Bluetooth Output Card
+            // 1. Earbuds Status Pill
             Surface(
-                color = if (externalStatus.hasBluetooth) Color(0xFFECFDF5) else if (externalStatus.isConnected) Color(0xFFF0F9FF) else Color(0xFFFFFBEB),
-                border = BorderStroke(
-                    1.dp,
-                    if (externalStatus.hasBluetooth) Color(0xFFA7F3D0) else if (externalStatus.isConnected) Color(0xFFBAE6FD) else Color(0xFFFDE68A)
-                ),
-                shape = RoundedCornerShape(13.dp),
+                color = if (externalStatus.isConnected) Color(0xFFECFDF5) else Color(0xFFFFFBEB),
+                border = BorderStroke(1.dp, if (externalStatus.isConnected) Color(0xFFA7F3D0) else Color(0xFFFDE68A)),
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(
-                        text = when {
-                            externalStatus.hasBluetooth -> "Bluetooth TWS Ready: ${externalStatus.bluetoothLabel}"
-                            externalStatus.isConnected -> "Headset Ready: ${externalStatus.deviceLabel}"
-                            !requireExternal -> "Speaker Guard Off · Playing on Phone Speaker"
-                            else -> "Connect Bluetooth TWS or Headphones"
-                        },
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = when {
-                            externalStatus.hasBluetooth -> Color(0xFF065F46)
-                            externalStatus.isConnected -> Color(0xFF0369A1)
-                            else -> Color(0xFF92400E)
-                        }
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(if (externalStatus.isConnected) Color(0xFF10B981) else Color(0xFFF59E0B))
                     )
-                    Text(
-                        text = "Phone Wi-Fi IP: $phoneIp · Pure A2DP / LE Audio (Mic Off)",
-                        fontSize = 10.5.sp,
-                        color = textSecondary
-                    )
+                    Column {
+                        Text(
+                            text = when {
+                                externalStatus.hasBluetooth -> "Earbuds connected"
+                                externalStatus.isConnected -> "Headphones connected"
+                                !requireExternal -> "Using phone speaker"
+                                else -> "Connect your earbuds"
+                            },
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (externalStatus.isConnected) Color(0xFF065F46) else Color(0xFF92400E)
+                        )
+                        Text(
+                            text = when {
+                                externalStatus.hasBluetooth -> externalStatus.bluetoothLabel ?: "Bluetooth ready"
+                                externalStatus.isConnected -> externalStatus.deviceLabel ?: "Ready"
+                                else -> "Keep earbuds paired only to your phone"
+                            },
+                            fontSize = 11.5.sp,
+                            color = textSecondary
+                        )
+                    }
                 }
             }
 
-            // PC Connection + Live Oboe Telemetry Card
+            // 2. Connect to PC Card
             Surface(
                 color = Color.White,
                 border = cardBorder,
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(18.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (foundPcName != null && foundPcIp != null) {
-                        Text(
-                            text = "Tap to use PC: $foundPcName ($foundPcIp)",
-                            color = accentBlue,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.clickable {
-                                pcIp = foundPcIp ?: ""
-                                validationError = null
-                            }
-                        )
+                        Surface(
+                            color = Color(0xFFF0F9FF),
+                            border = BorderStroke(1.dp, Color(0xFFBAE6FD)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    pcIp = foundPcIp ?: ""
+                                    validationError = null
+                                }
+                        ) {
+                            Text(
+                                text = "Tap to use found PC: $foundPcIp",
+                                color = Color(0xFF0369A1),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
                     }
 
                     OutlinedTextField(
@@ -459,154 +479,48 @@ fun PulseBridgeV2Screen(
                             pcIp = it
                             validationError = null
                         },
-                        label = { Text("PC Wi-Fi IP (shown in Windows PulseBridge)") },
+                        label = { Text("PC Wi-Fi Code (shown in PC app)") },
                         placeholder = { Text("e.g. 192.168.1.5") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
 
                     if (validationError != null) {
-                        Text(text = validationError!!, color = Color(0xFFB91C1C), fontSize = 11.5.sp)
+                        Text(text = validationError!!, color = Color(0xFFB91C1C), fontSize = 12.sp)
                     }
-
-                    LinearProgressIndicator(
-                        progress = { (levelPct / 100f).coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth().height(8.dp),
-                        color = accentGreen,
-                        trackColor = Color(0xFFE2E8F0)
-                    )
 
                     if (isConnected) {
-                        Surface(
-                            color = Color(0xFFF8FAFC),
-                            border = cardBorder,
-                            shape = RoundedCornerShape(9.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(9.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "$apiLabel · $formatLabel · ${streamSr / 1000}kHz · $codecLabel",
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = textPrimary
-                                    )
-                                    Text(
-                                        text = "Re-Tune",
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = accentBlue,
-                                        modifier = Modifier.clickable { NativeBridge.requestLatencyReset() }
-                                    )
-                                }
-                                Text(
-                                    text = "Buf: ${bufferMs}ms · Jit: ${effectiveJitterMs}ms${if (jitterMs == 0) " (Auto)" else ""} · xRuns: $xRunCount · Underrun: $underrunCount · RX: $rxPackets · ARQ: $arqRecovered · Lost: $lostPackets",
-                                    fontSize = 10.sp,
-                                    color = textSecondary
-                                )
-                            }
-                        }
+                        LinearProgressIndicator(
+                            progress = { (levelPct / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = Color(0xFF10B981),
+                            trackColor = Color(0xFFE2E8F0)
+                        )
                     }
                 }
             }
 
-            // Latency / Stability & Audio Output Path Card
+            // 3. Simple Volume Card
             Surface(
                 color = Color.White,
                 border = cardBorder,
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(18.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Jitter Buffer (Auto-Full Recommended)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = textPrimary)
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(
-                            0 to "Auto\nSmart",
-                            20 to "20ms\nWired",
-                            40 to "40ms\nTWS HD+",
-                            65 to "65ms\nStable"
-                        ).forEach { (ms, label) ->
-                            val selected = jitterMs == ms
-                            Surface(
-                                color = if (selected) Color(0xFFECFDF5) else Color(0xFFF8FAFC),
-                                border = BorderStroke(1.dp, if (selected) accentGreen else Color(0xFFE2E8F0)),
-                                shape = RoundedCornerShape(9.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable {
-                                        jitterMs = ms
-                                        NativeBridge.setJitterBufferMs(ms)
-                                        NativeBridge.requestLatencyReset()
-                                    }
-                            ) {
-                                Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = label,
-                                        fontSize = 11.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) Color(0xFF065F46) else textSecondary,
-                                        lineHeight = 14.sp
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    Text("Android Audio Output (Fixes OEM Crackle / Static)", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = textPrimary)
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(
-                            0 to "Auto\nBT Safe",
-                            1 to "Safe\nOpenSL ES",
-                            2 to "Low-Lat\nWired"
-                        ).forEach { (modeId, label) ->
-                            val selected = outputMode == modeId
-                            Surface(
-                                color = if (selected) Color(0xFFE0F2FE) else Color(0xFFF8FAFC),
-                                border = BorderStroke(1.dp, if (selected) accentBlue else Color(0xFFE2E8F0)),
-                                shape = RoundedCornerShape(9.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable {
-                                        outputMode = modeId
-                                        NativeBridge.setOutputMode(modeId)
-                                    }
-                            ) {
-                                Box(modifier = Modifier.padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = label,
-                                        fontSize = 10.5.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) Color(0xFF0369A1) else textSecondary,
-                                        lineHeight = 13.sp
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Volume Controls Card
-            Surface(
-                color = Color.White,
-                border = cardBorder,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Volume Controls", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = textPrimary)
+                        Text("Volume", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = textPrimary)
                         Surface(
                             color = if (isMuted) Color(0xFFFEE2E2) else Color(0xFFF1F5F9),
                             border = BorderStroke(1.dp, if (isMuted) Color(0xFFFCA5A5) else Color(0xFFCBD5E1)),
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.clickable {
                                 isMuted = !isMuted
                                 AudioRelayService.isMutedState = isMuted
@@ -619,99 +533,254 @@ fun PulseBridgeV2Screen(
                             }
                         ) {
                             Text(
-                                text = if (isMuted) "PC Muted (Tap Unmute)" else "Mute PC",
-                                fontSize = 10.5.sp,
+                                text = if (isMuted) "Unmute" else "Mute",
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (isMuted) Color(0xFFB91C1C) else textPrimary,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
                             )
                         }
                     }
 
-                    Column {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("PC Audio Volume (Soft-Limited Boost)", fontSize = 11.5.sp, color = textPrimary)
-                            Text("${pcVolumePct.toInt()}%", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = accentGreen)
-                        }
-                        Slider(
-                            value = pcVolumePct,
-                            onValueChange = { onPcVolumeChange(it) },
-                            valueRange = 0f..200f,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("PC Sound", fontSize = 12.5.sp, color = textPrimary)
+                        Text("${pcVolumePct.toInt()}%", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = accentGreen)
                     }
+                    Slider(
+                        value = pcVolumePct,
+                        onValueChange = { onPcVolumeChange(it) },
+                        valueRange = 0f..150f,
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
-                    Column {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Windows PC Bridge Vol (Remote)", fontSize = 11.5.sp, color = textPrimary)
-                            Text(
-                                text = if (pcIp.isNotBlank()) "${winRemoteVolume.toInt()}%" else "Enter PC IP",
-                                fontSize = 11.5.sp,
-                                color = textSecondary
-                            )
-                        }
-                        Slider(
-                            value = winRemoteVolume,
-                            enabled = pcIp.isNotBlank(),
-                            onValueChange = { next ->
-                                winRemoteVolume = next
-                                val v = next.toInt()
-                                if (abs(v - lastSentWinVol) >= 3) {
-                                    lastSentWinVol = v
-                                    AudioRelayService.sendRemoteControl(pcIp, 59150, AudioRelayService.CMD_WIN_BRIDGE_VOL, v)
-                                }
-                            },
-                            onValueChangeFinished = {
-                                val v = winRemoteVolume.toInt()
-                                lastSentWinVol = v
-                                AudioRelayService.sendRemoteControl(pcIp, 59150, AudioRelayService.CMD_WIN_BRIDGE_VOL, v)
-                            },
-                            valueRange = 0f..150f,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Phone Sound", fontSize = 12.5.sp, color = textPrimary)
+                        Text("${sysMediaPct.toInt()}%", fontSize = 12.5.sp, color = textSecondary)
                     }
+                    Slider(
+                        value = sysMediaPct,
+                        onValueChange = { next ->
+                            draggingSysVol = true
+                            sysMediaPct = next
+                            val idx = ((next / 100f) * sysMaxVol).toInt().coerceIn(0, sysMaxVol)
+                            audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, idx, 0)
+                        },
+                        onValueChangeFinished = { draggingSysVol = false },
+                        valueRange = 0f..100f,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
 
-                    Column {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Phone Bluetooth / Media Volume", fontSize = 11.5.sp, color = textPrimary)
-                            Text("${sysMediaPct.toInt()}%", fontSize = 11.5.sp, color = textSecondary)
-                        }
-                        Slider(
-                            value = sysMediaPct,
-                            onValueChange = { next ->
-                                draggingSysVol = true
-                                sysMediaPct = next
-                                val idx = ((next / 100f) * sysMaxVol).toInt().coerceIn(0, sysMaxVol)
-                                audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, idx, 0)
-                            },
-                            onValueChangeFinished = { draggingSysVol = false },
-                            valueRange = 0f..100f,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-
+            // 4. Background Play Helper (Prominent only if needed!)
+            if (!isBatteryUnrestricted) {
+                Surface(
+                    color = Color(0xFFFFFBEB),
+                    border = BorderStroke(1.dp, Color(0xFFFDE68A)),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Vol Buttons:", fontSize = 10.5.sp, color = textSecondary)
-                        listOf("pc" to "PC Audio", "phone" to "Phone Media").forEach { (key, label) ->
-                            val selected = hwVolKeyTarget == key
-                            Surface(
-                                color = if (selected) Color(0xFFE0F2FE) else Color(0xFFF8FAFC),
-                                border = BorderStroke(1.dp, if (selected) accentBlue else Color(0xFFE2E8F0)),
-                                shape = RoundedCornerShape(7.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable { onHwVolKeyTargetChange(key) }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Keep playing with screen off", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFF92400E))
+                            Text("Tap Allow for smooth background sound", fontSize = 11.sp, color = textSecondary)
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        OutlinedButton(
+                            onClick = { onRequestUnrestrictedBattery() },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, Color(0xFFF59E0B))
+                        ) {
+                            Text("Allow", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF92400E))
+                        }
+                    }
+                }
+            }
+
+            // 5. Collapsible More Options (Closed by default for simple UX!)
+            Surface(
+                color = Color.White,
+                border = cardBorder,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showAdvanced = !showAdvanced }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("More Options", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF475569))
+                        Text(if (showAdvanced) "▴" else "▾", fontSize = 14.sp, color = textSecondary)
+                    }
+
+                    if (showAdvanced) {
+                        HorizontalDivider(color = Color(0xFFF1F5F9))
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Smoothness / Delay", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = textPrimary)
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(
+                                    0 to "Auto",
+                                    20 to "Fast",
+                                    40 to "Normal",
+                                    65 to "Smooth"
+                                ).forEach { (ms, label) ->
+                                    val selected = jitterMs == ms
+                                    Surface(
+                                        color = if (selected) Color(0xFFECFDF5) else Color(0xFFF8FAFC),
+                                        border = BorderStroke(1.dp, if (selected) accentGreen else Color(0xFFE2E8F0)),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable {
+                                                jitterMs = ms
+                                                NativeBridge.setJitterBufferMs(ms)
+                                                NativeBridge.requestLatencyReset()
+                                            }
+                                    ) {
+                                        Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = label,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (selected) Color(0xFF065F46) else textSecondary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text("Fix Crackle Mode", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = textPrimary)
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(
+                                    0 to "Auto",
+                                    1 to "Compatible",
+                                    2 to "Wired Fast"
+                                ).forEach { (modeId, label) ->
+                                    val selected = outputMode == modeId
+                                    Surface(
+                                        color = if (selected) Color(0xFFE0F2FE) else Color(0xFFF8FAFC),
+                                        border = BorderStroke(1.dp, if (selected) accentBlue else Color(0xFFE2E8F0)),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable {
+                                                outputMode = modeId
+                                                NativeBridge.setOutputMode(modeId)
+                                            }
+                                    ) {
+                                        Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = label,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (selected) Color(0xFF0369A1) else textSecondary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("Always use Bluetooth earbuds", fontSize = 12.sp, color = textPrimary)
+                                Switch(checked = preferBluetooth, onCheckedChange = { preferBluetooth = it }, enabled = !isConnected)
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("Mute phone speaker if unplugged", fontSize = 12.sp, color = textPrimary)
+                                Switch(checked = requireExternal, onCheckedChange = { requireExternal = it }, enabled = !isConnected)
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("Pause other apps during PC sound", fontSize = 12.sp, color = textPrimary)
+                                Switch(checked = audioFocus, onCheckedChange = { audioFocus = it }, enabled = !isConnected)
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(modifier = Modifier.padding(vertical = 5.dp), contentAlignment = Alignment.Center) {
+                                Text("Vol buttons:", fontSize = 11.5.sp, color = textSecondary)
+                                listOf("pc" to "PC Sound", "phone" to "Phone").forEach { (key, label) ->
+                                    val selected = hwVolKeyTarget == key
+                                    Surface(
+                                        color = if (selected) Color(0xFFE0F2FE) else Color(0xFFF8FAFC),
+                                        border = BorderStroke(1.dp, if (selected) accentBlue else Color(0xFFE2E8F0)),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable { onHwVolKeyTargetChange(key) }
+                                    ) {
+                                        Box(modifier = Modifier.padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = label,
+                                                fontSize = 11.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (selected) Color(0xFF0369A1) else textSecondary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (pcIp.isNotBlank()) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Remote PC Bridge Vol", fontSize = 11.5.sp, color = textSecondary)
+                                    Text("${winRemoteVolume.toInt()}%", fontSize = 11.5.sp, color = textSecondary)
+                                }
+                                Slider(
+                                    value = winRemoteVolume,
+                                    onValueChange = { next ->
+                                        winRemoteVolume = next
+                                        val v = next.toInt()
+                                        if (abs(v - lastSentWinVol) >= 3) {
+                                            lastSentWinVol = v
+                                            AudioRelayService.sendRemoteControl(pcIp, 59150, AudioRelayService.CMD_WIN_BRIDGE_VOL, v)
+                                        }
+                                    },
+                                    onValueChangeFinished = {
+                                        val v = winRemoteVolume.toInt()
+                                        lastSentWinVol = v
+                                        AudioRelayService.sendRemoteControl(pcIp, 59150, AudioRelayService.CMD_WIN_BRIDGE_VOL, v)
+                                    },
+                                    valueRange = 0f..150f,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+
+                            if (isBatteryUnrestricted) {
+                                Text("Background play: ON", fontSize = 11.sp, color = accentGreen)
+                            }
+                            Text(
+                                text = "Phone IP: $phoneIp · $apiLabel $formatLabel ${streamSr / 1000}kHz · $codecLabel",
+                                fontSize = 10.sp,
+                                color = textSecondary
+                            )
+                            if (isConnected) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
                                     Text(
-                                        text = label,
+                                        text = "Buf ${bufferMs}ms · Jit ${effectiveJitterMs}ms · xR $xRunCount · UR $underrunCount · ARQ $arqRecovered · Lost $lostPackets",
+                                        fontSize = 10.sp,
+                                        color = textSecondary
+                                    )
+                                    Text(
+                                        text = "Reset",
                                         fontSize = 10.5.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) Color(0xFF0369A1) else textSecondary
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = accentBlue,
+                                        modifier = Modifier.clickable { NativeBridge.requestLatencyReset() }
                                     )
                                 }
                             }
@@ -719,98 +788,16 @@ fun PulseBridgeV2Screen(
                     }
                 }
             }
-
-            // TWS Safety Switches
-            Surface(
-                color = Color.White,
-                border = cardBorder,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Prefer Bluetooth TWS", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = textPrimary)
-                            Text("Always locks audio onto connected TWS / LE Audio", fontSize = 10.5.sp, color = textSecondary)
-                        }
-                        Switch(checked = preferBluetooth, onCheckedChange = { preferBluetooth = it }, enabled = !isConnected)
-                    }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Headphones / BT Only Guard", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = textPrimary)
-                            Text("Mutes phone speaker if earbuds disconnect", fontSize = 10.5.sp, color = textSecondary)
-                        }
-                        Switch(checked = requireExternal, onCheckedChange = { requireExternal = it }, enabled = !isConnected)
-                    }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Focus PC Audio (Pause Other Apps)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = textPrimary)
-                            Text("Keeps YouTube/Reels from interrupting PC sound in TWS", fontSize = 10.5.sp, color = textSecondary)
-                        }
-                        Switch(checked = audioFocus, onCheckedChange = { audioFocus = it }, enabled = !isConnected)
-                    }
-                }
-            }
-
-            // Background Run Survival Card
-            Surface(
-                color = if (isBatteryUnrestricted) Color(0xFFECFDF5) else Color(0xFFFFFBEB),
-                border = BorderStroke(1.dp, if (isBatteryUnrestricted) Color(0xFFA7F3D0) else Color(0xFFFDE68A)),
-                shape = RoundedCornerShape(13.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text(
-                        text = if (isBatteryUnrestricted) "Background Run: Unrestricted Battery OK" else "Background Run Restricted — Tap Below",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (isBatteryUnrestricted) Color(0xFF065F46) else Color(0xFF92400E)
-                    )
-                    OutlinedButton(
-                        onClick = { onRequestUnrestrictedBattery() },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(9.dp),
-                        border = BorderStroke(1.dp, if (isBatteryUnrestricted) Color(0xFFA7F3D0) else Color(0xFFF59E0B))
-                    ) {
-                        Text(
-                            text = if (isBatteryUnrestricted) "Battery Settings (Unrestricted OK)" else "Fix Background Run (Allow Unrestricted)",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isBatteryUnrestricted) Color(0xFF065F46) else Color(0xFF92400E)
-                        )
-                    }
-                    Text(
-                        text = "Tip: On Infinix/Xiaomi/Realme phones, also turn ON Auto-start for PulseBridge in Phone Master / Battery Manager.",
-                        fontSize = 10.sp,
-                        color = textSecondary
-                    )
-                }
-            }
-
-            // Honest Bluetooth Physics Note
-            Surface(
-                color = Color(0xFFF8FAFC),
-                border = cardBorder,
-                shape = RoundedCornerShape(11.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = "Bluetooth Latency Truth: PulseBridge Wi-Fi adds only ~15–25ms. Total delay depends on your earbuds' codec (SBC ~200ms · AAC ~150ms · aptX ~100ms · LE Audio LC3 ~40ms) — zero Developer Mode required.",
-                    fontSize = 10.sp,
-                    color = textSecondary,
-                    modifier = Modifier.padding(10.dp)
-                )
-            }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         Button(
             onClick = {
                 if (!isConnected) {
                     val target = pcIp.trim()
                     if (target.isEmpty()) {
-                        validationError = "Enter your PC's Wi-Fi IP shown in the Windows PulseBridge app."
+                        validationError = "Enter the Wi-Fi code shown in the Windows PulseBridge app."
                     } else {
                         validationError = null
                         onStartAudio(
@@ -832,15 +819,17 @@ fun PulseBridgeV2Screen(
                     isConnected = false
                 }
             },
-            modifier = Modifier.fillMaxWidth().height(52.dp),
-            shape = RoundedCornerShape(13.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp),
+            shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.buttonColors(
                 containerColor = if (isConnected) Color(0xFFDC2626) else accentGreen
             )
         ) {
             Text(
-                text = if (isConnected) "Stop Audio" else "Connect & Start",
-                fontSize = 16.sp,
+                text = if (isConnected) "Stop" else "Start Listening",
+                fontSize = 17.sp,
                 fontWeight = FontWeight.Bold,
                 color = Color.White
             )

@@ -1,7 +1,7 @@
 [package]
 name = "pulsebridge-desktop"
-version = "2.2.0"
-description = "PulseBridge v2.2.0 — Final Studio PC to Bluetooth TWS Bridge (MMCSS, ARQ, Auto-Jitter)"
+version = "3.0.0"
+description = "PulseBridge v3.0.0 — Simple PC Sound to Phone Earbuds"
 edition = "2021"
 
 [lib]

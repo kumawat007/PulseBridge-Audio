@@ -1,48 +1,27 @@
-PulseBridge Audio v2.2.0 — Final Studio PC to Bluetooth TWS Engine
-====================================================================================
+PulseBridge v3.0.0 — Simple PC Sound in Your Bluetooth Earbuds
+================================================================
 
-Files in this release:
-  1. PulseBridge-Windows-Setup.exe     (Windows 10/11 64-bit Installer)
-  2. PulseBridge-Android.apk           (Android 8.1+ Signed Release APK, ARM64 + ARMv7)
-  3. PulseBridge-Windows-Portable.zip  (Windows no-install portable version)
-  4. PulseBridge-Windows-Android.zip   (All-in-one .exe + .apk + guide)
-  5. PulseBridge-Windows-Android.7z    (Smallest LZMA2 archive: .exe + .apk + guide)
-  6. SETUP-GUIDE.txt                   (This guide)
-  7. SHA256SUMS.txt                    (SHA-256 checksums for every file)
+No ADB. No Developer Mode. No Shizuku. No Mic permission.
 
-------------------------------------------------------------------------------------
-1. Windows PC Setup
-------------------------------------------------------------------------------------
-1) Install & open "PulseBridge-Windows-Setup.exe" (adds Private/Domain + scoped Public UDP 59150/5353 firewall rules).
-   Tip: Setting your home Wi-Fi to "Private" in Windows Settings -> Network -> Wi-Fi is still recommended.
-2) Choose Quality:
-   - HD+ Opus Studio (510 kbps Music · 10ms) — Recommended for Bluetooth TWS
-   - Lossless PCM16 (48kHz Stereo · 0ms Codec) — Best on strong 5GHz Wi-Fi / USB
-   - Ultra-Low Opus (384 kbps · 5ms) — Gaming / Video lip-sync
-   - Balanced Wi-Fi (256 kbps · 20ms) — Busy 2.4GHz Wi-Fi
-3) Keep "Silence PC Monitor Speakers" checked (uses VB-Audio Virtual Cable while
-   streaming and restores your monitor/laptop speakers on Stop).
-4) Click "Start Audio" (Phone IP is auto-detected over Wi-Fi).
+3 Easy Steps:
+1. PC: Install "PulseBridge-Windows-Setup.exe", open it, and click "Start".
+   (Optional: install free VB-Audio Virtual Cable to mute PC speakers automatically.)
+2. Phone: Install "PulseBridge-Android.apk" and connect your Bluetooth earbuds.
+   Tip: Keep your earbuds paired ONLY to your phone (click "Forget" on your PC
+   if previously paired there, so they never ask to re-pair).
+3. Connect: Tap the found PC (or type the Wi-Fi code shown on your PC) and tap
+   "Start Listening".
 
-------------------------------------------------------------------------------------
-2. Android Phone Setup (No Shizuku · No Developer Mode · No Mic Permission)
-------------------------------------------------------------------------------------
-1) Install "PulseBridge-Android.apk" on your phone.
-2) Connect your Bluetooth TWS earbuds (or wired/USB-C headphones).
-3) Open PulseBridge v2 HD+ -> Tap "Fix Background Run" -> Allow Unrestricted Battery.
-   (On Infinix / Xiaomi / Realme, also enable Auto-start in Phone Master / Battery.)
-4) Tap your PC's Wi-Fi IP -> Keep Jitter on "Auto Smart" (or 40ms TWS HD+ / 65ms Stable) -> Connect & Start.
-   If you hear crackle/static on your phone brand (Infinix/Xiaomi/Samsung), switch Output Mode to "Safe OpenSL ES".
-5) Use PC Audio Volume (0%-200% soft-limited), Windows PC Bridge Vol (remote 0%-150%),
-   and Phone Media Volume independently. Toggle Vol Buttons between PC Audio & Phone Media.
+Tips if you hear crackle or delay:
+- Keep Windows on "Smooth Earbuds (Recommended)" (best on 2.4 GHz Wi-Fi).
+- On Android, open "More Options" -> Fix Crackle Mode -> try "Compatible".
+- Use 5 GHz Wi-Fi (or phone USB tethering) for the lowest possible delay.
+- Windows Sound -> Audio enhancements -> Off.
 
-------------------------------------------------------------------------------------
-3. Honest Bluetooth Latency Truth
-------------------------------------------------------------------------------------
-PulseBridge Wi-Fi adds only ~15-25 ms. Real-world wireless delay depends on the codec
-your phone & TWS earbuds support automatically:
-  - LE Audio (LC3):          ~30-50 ms
-  - aptX Adaptive / aptX:    ~50-130 ms
-  - AAC (Android TWS):       ~130-200 ms
-  - SBC (Standard BT):       ~150-250 ms
-For near-instant ~20-40 ms audio, plug wired/USB-C headphones into your phone.
+Files:
+- PulseBridge-Windows-Setup.exe     Windows 10/11 installer
+- PulseBridge-Android.apk           Android 8.1+ app
+- PulseBridge-Windows-Portable.zip  Windows no-install version
+- PulseBridge-Windows-Android.zip   Both apps together (.zip)
+- PulseBridge-Windows-Android.7z    Smallest download (.7z)
+- SHA256SUMS.txt                    Verify file integrity
