@@ -276,7 +276,7 @@ fun PulseBridgeV2Screen(
     val sysMaxVol = remember { audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
 
     var pcIp by remember { mutableStateOf(prefs.getString("pc_ip", "") ?: "") }
-    var jitterMs by remember { mutableIntStateOf(prefs.getInt("jitter_ms", 40)) }
+    var jitterMs by remember { mutableIntStateOf(prefs.getInt("jitter_ms", 0)) } // 0 = Auto-Full
     var outputMode by remember { mutableIntStateOf(prefs.getInt("output_mode", 0)) }
     var audioFocus by remember { mutableStateOf(prefs.getBoolean("audio_focus", true)) }
     var requireExternal by remember { mutableStateOf(prefs.getBoolean("require_external", true)) }
@@ -295,7 +295,8 @@ fun PulseBridgeV2Screen(
     var levelPct by remember { mutableIntStateOf(0) }
     var rxPackets by remember { mutableIntStateOf(0) }
     var lostPackets by remember { mutableIntStateOf(0) }
-    var fecRecovered by remember { mutableIntStateOf(0) }
+    var arqRecovered by remember { mutableIntStateOf(0) }
+    var effectiveJitterMs by remember { mutableIntStateOf(35) }
     var reorderedPackets by remember { mutableIntStateOf(0) }
     var underrunCount by remember { mutableIntStateOf(0) }
     var codecLabel by remember { mutableStateOf("Waiting") }
@@ -333,7 +334,8 @@ fun PulseBridgeV2Screen(
             levelPct = if (running) NativeBridge.getLevelPercent() else 0
             rxPackets = if (running) NativeBridge.getRxPackets() else 0
             lostPackets = if (running) NativeBridge.getLostPackets() else 0
-            fecRecovered = if (running) NativeBridge.getFecRecoveredPackets() else 0
+            arqRecovered = if (running) NativeBridge.getArqRecoveredPackets() else 0
+            effectiveJitterMs = if (running) NativeBridge.getEffectiveJitterMs() else 35
             reorderedPackets = if (running) NativeBridge.getReorderedPackets() else 0
             underrunCount = if (running) NativeBridge.getUnderrunCount() else 0
             codecLabel = when (if (running) NativeBridge.getActiveCodecCode() else 0) {
@@ -387,7 +389,7 @@ fun PulseBridgeV2Screen(
                     shape = RoundedCornerShape(999.dp)
                 ) {
                     Text(
-                        text = "v2.1.0",
+                        text = "v2.2.0",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color(0xFF065F46),
@@ -502,7 +504,7 @@ fun PulseBridgeV2Screen(
                                     )
                                 }
                                 Text(
-                                    text = "Buf: ${bufferMs}ms · xRuns: $xRunCount · Underrun: $underrunCount · RX: $rxPackets · Reorder: $reorderedPackets · Lost: $lostPackets",
+                                    text = "Buf: ${bufferMs}ms · Jit: ${effectiveJitterMs}ms${if (jitterMs == 0) " (Auto)" else ""} · xRuns: $xRunCount · Underrun: $underrunCount · RX: $rxPackets · ARQ: $arqRecovered · Lost: $lostPackets",
                                     fontSize = 10.sp,
                                     color = textSecondary
                                 )
@@ -520,12 +522,13 @@ fun PulseBridgeV2Screen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Jitter Buffer Preset (30–50ms Recommended for Wi-Fi)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = textPrimary)
+                    Text("Jitter Buffer (Auto-Full Recommended)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = textPrimary)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(
-                            20 to "20ms\nUltra-Low",
-                            40 to "40ms\nHD+ TWS",
-                            65 to "65ms\nZero-Crackle"
+                            0 to "Auto\nSmart",
+                            20 to "20ms\nWired",
+                            40 to "40ms\nTWS HD+",
+                            65 to "65ms\nStable"
                         ).forEach { (ms, label) ->
                             val selected = jitterMs == ms
                             Surface(

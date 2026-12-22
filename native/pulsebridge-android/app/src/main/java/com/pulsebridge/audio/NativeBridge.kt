@@ -26,6 +26,8 @@ object NativeBridge {
     external fun getFecRecoveredPackets(): Int
     external fun getReorderedPackets(): Int
     external fun getUnderrunCount(): Int
+    external fun getArqRecoveredPackets(): Int
+    external fun getEffectiveJitterMs(): Int
     external fun getActiveCodecCode(): Int     // 0=Waiting, 1=Opus HD+, 2=Lossless PCM16
     external fun getStreamSampleRate(): Int
     external fun getStreamBurstFrames(): Int

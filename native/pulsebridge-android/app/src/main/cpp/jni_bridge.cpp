@@ -116,6 +116,16 @@ Java_com_pulsebridge_audio_NativeBridge_getUnderrunCount(JNIEnv* /*env*/, jobjec
 }
 
 JNIEXPORT jint JNICALL
+Java_com_pulsebridge_audio_NativeBridge_getArqRecoveredPackets(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.getArqRecoveredPackets();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pulsebridge_audio_NativeBridge_getEffectiveJitterMs(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine.getEffectiveJitterMs();
+}
+
+JNIEXPORT jint JNICALL
 Java_com_pulsebridge_audio_NativeBridge_getActiveCodecCode(JNIEnv* /*env*/, jobject /*thiz*/) {
     return gEngine.getActiveCodecCode();
 }

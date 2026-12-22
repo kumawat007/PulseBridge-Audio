@@ -6,6 +6,7 @@ use audiopus::{
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::{traits::*, HeapRb};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::net::{IpAddr, UdpSocket};
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
@@ -28,6 +29,104 @@ pub const FLAG_HELLO: u8 = 0x01;
 pub const FLAG_OPUS: u8 = 0x03;
 pub const FLAG_CONTROL: u8 = 0x04;
 pub const FLAG_PCM16: u8 = 0x05; // Lossless 48kHz / 16-bit stereo (0.0ms codec delay)
+pub const FLAG_NACK: u8 = 0x06;  // Selective UDP ARQ retransmission request
+
+const UDP_SOCKET_BUF_BYTES: i32 = 1_048_576; // 1 MB (matching SonoBus for burst immunity)
+const ARQ_CACHE_SLOTS: usize = 64;           // Power of two (~320-640ms history)
+const MAX_NACK_QUEUE: usize = 16;
+
+#[cfg(windows)]
+#[link(name = "avrt")]
+extern "system" {
+    fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> isize;
+    fn AvRevertMmThreadCharacteristics(avrt_handle: isize) -> i32;
+}
+
+/// Elevates the Windows audio encoding thread to MMCSS "Pro Audio" priority so browser/game
+/// CPU spikes cannot starve real-time UDP packet transmission.
+struct MmcssProAudioGuard {
+    handle: isize,
+}
+
+impl MmcssProAudioGuard {
+    fn enable() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            // UTF-16 "Pro Audio\0"
+            let task: [u16; 10] = [
+                b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16, b'A' as u16,
+                b'u' as u16, b'd' as u16, b'i' as u16, b'o' as u16, 0,
+            ];
+            let mut idx: u32 = 0;
+            let handle = AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut idx);
+            return Self { handle };
+        }
+        #[cfg(not(windows))]
+        Self { handle: 0 }
+    }
+}
+
+impl Drop for MmcssProAudioGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.handle != 0 {
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(self.handle);
+            }
+        }
+    }
+}
+
+/// Fixed 64-slot ring cache storing recently transmitted audio packets for zero-alloc ARQ resend.
+pub struct ArqPacketCache {
+    occupied: [bool; ARQ_CACHE_SLOTS],
+    seqs: [u32; ARQ_CACHE_SLOTS],
+    lens: [usize; ARQ_CACHE_SLOTS],
+    data: Vec<[u8; 2048]>,
+}
+
+impl ArqPacketCache {
+    pub fn new() -> Self {
+        Self {
+            occupied: [false; ARQ_CACHE_SLOTS],
+            seqs: [0; ARQ_CACHE_SLOTS],
+            lens: [0; ARQ_CACHE_SLOTS],
+            data: vec![[0u8; 2048]; ARQ_CACHE_SLOTS],
+        }
+    }
+
+    pub fn store(&mut self, seq: u32, packet: &[u8]) {
+        if packet.len() > 2048 {
+            return;
+        }
+        let slot = (seq as usize) & (ARQ_CACHE_SLOTS - 1);
+        self.occupied[slot] = true;
+        self.seqs[slot] = seq;
+        self.lens[slot] = packet.len();
+        self.data[slot][..packet.len()].copy_from_slice(packet);
+    }
+
+    pub fn get(&self, seq: u32) -> Option<&[u8]> {
+        let slot = (seq as usize) & (ARQ_CACHE_SLOTS - 1);
+        if self.occupied[slot] && self.seqs[slot] == seq {
+            Some(&self.data[slot][..self.lens[slot]])
+        } else {
+            None
+        }
+    }
+}
+
+pub fn parse_nack_packet(packet: &[u8]) -> Option<(u32, u8)> {
+    if packet.len() < 11 || packet[10] != FLAG_NACK {
+        return None;
+    }
+    let start_seq = u32::from_le_bytes([packet[2], packet[3], packet[4], packet[5]]);
+    let raw_count = u16::from_le_bytes([packet[6], packet[7]]);
+    let count = raw_count.clamp(1, 4) as u8;
+    Some((start_seq, count))
+}
+
+pub type NackQueue = Arc<Mutex<VecDeque<(u32, u8)>>>;
 
 #[cfg(windows)]
 #[link(name = "winmm")]
@@ -173,18 +272,36 @@ extern "system" {
     fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
 }
 
-/// Tag outgoing UDP audio packets with DSCP EF (0xB8) for WMM Wi-Fi low-delay priority
+/// Tag outgoing UDP audio packets with best-effort DSCP EF (0xB8) and size socket buffers to 1 MB.
 fn apply_low_delay_qos(socket: &UdpSocket) {
     #[cfg(windows)]
     unsafe {
         const IPPROTO_IP: i32 = 0;
         const IP_TOS: i32 = 3;
+        const SOL_SOCKET: i32 = 0xFFFF;
+        const SO_SNDBUF: i32 = 0x1001;
+        const SO_RCVBUF: i32 = 0x1002;
         let tos: i32 = 0xB8;
         let _ = setsockopt(
             socket.as_raw_socket() as usize,
             IPPROTO_IP,
             IP_TOS,
             &tos as *const i32 as *const u8,
+            std::mem::size_of::<i32>() as i32,
+        );
+        let buf_sz: i32 = UDP_SOCKET_BUF_BYTES;
+        let _ = setsockopt(
+            socket.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_SNDBUF,
+            &buf_sz as *const i32 as *const u8,
+            std::mem::size_of::<i32>() as i32,
+        );
+        let _ = setsockopt(
+            socket.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_RCVBUF,
+            &buf_sz as *const i32 as *const u8,
             std::mem::size_of::<i32>() as i32,
         );
     }
@@ -412,9 +529,11 @@ pub fn spawn_hello_listener(
     volume_pct: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
     detected_phone_ip: Arc<Mutex<Option<String>>>,
+    nack_queue: NackQueue,
 ) -> Result<thread::JoinHandle<()>, String> {
     let socket = UdpSocket::bind(("0.0.0.0", bind_port))
         .map_err(|e| format!("Failed to bind UDP port {bind_port}: {e}"))?;
+    apply_low_delay_qos(&socket);
     let _ = socket.set_read_timeout(Some(Duration::from_millis(80)));
 
     let handle = thread::spawn(move || {
@@ -432,8 +551,19 @@ pub fn spawn_hello_listener(
                             *guard = Some(src_ip);
                         }
                     }
-                    if packet[10] == FLAG_CONTROL {
-                        handle_control_packet(&packet[..len], &volume_pct, &muted);
+                    match packet[10] {
+                        FLAG_CONTROL => handle_control_packet(&packet[..len], &volume_pct, &muted),
+                        FLAG_NACK => {
+                            if let Some(req) = parse_nack_packet(&packet[..len]) {
+                                if let Ok(mut q) = nack_queue.lock() {
+                                    if q.len() >= MAX_NACK_QUEUE {
+                                        q.pop_front();
+                                    }
+                                    q.push_back(req);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -667,6 +797,7 @@ pub fn spawn_pc_speaker_sender(
     level_x1000: Arc<AtomicU32>,
     tx_packets: Arc<AtomicU32>,
     last_error: Arc<Mutex<Option<String>>>,
+    nack_queue: NackQueue,
 ) -> Result<thread::JoinHandle<()>, String> {
     let host = cpal::default_host();
     let playback = find_playback_device(&host, playback_device_name.as_deref())
@@ -690,6 +821,7 @@ pub fn spawn_pc_speaker_sender(
 
     let handle = thread::spawn(move || {
         let _timer_guard = HighResTimerGuard::enable();
+        let _mmcss_guard = MmcssProAudioGuard::enable();
         let err_cb = Arc::clone(&last_error);
         let mut resampler_f32 = Stereo48kResampler::new(in_channels, in_rate);
         let mut resampler_i16 = Stereo48kResampler::new(in_channels, in_rate);
@@ -782,9 +914,24 @@ pub fn spawn_pc_speaker_sender(
         let mut seq: u32 = 0;
         let mut frame = vec![0f32; frame_samples];
         let mut packet = [0u8; 2048];
+        let mut arq_cache = ArqPacketCache::new();
         let mut cached_dest: Option<(String, std::net::SocketAddr)> = None;
 
         while running.load(Ordering::Relaxed) {
+            // Service selective UDP ARQ retransmission requests immediately (non-blocking)
+            if let Some((_, dest)) = cached_dest.as_ref() {
+                if let Ok(mut q) = nack_queue.try_lock() {
+                    while let Some((start_seq, count)) = q.pop_front() {
+                        for offset in 0..count {
+                            let req_seq = start_seq.wrapping_add(offset as u32);
+                            if let Some(cached_pkt) = arq_cache.get(req_seq) {
+                                let _ = socket.send_to(cached_pkt, *dest);
+                            }
+                        }
+                    }
+                }
+            }
+
             if consumer.occupied_len() >= frame_samples {
                 let read = consumer.pop_slice(&mut frame);
                 if read == frame_samples {
@@ -835,6 +982,7 @@ pub fn spawn_pc_speaker_sender(
                                 None
                             };
                             if let Some(total_len) = pkt_len {
+                                arq_cache.store(seq, &packet[..total_len]);
                                 if socket.send_to(&packet[..total_len], dest).is_ok() {
                                     tx_packets.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -995,5 +1143,27 @@ mod packet_v2_tests {
             let frames = decoder.decode_float(Some(pkt), out, false).expect("decode opus frame");
             assert_eq!(frames, p.frame_frames, "{name} decoded frame count mismatch");
         }
+    }
+
+    #[test]
+    fn arq_cache_stores_wraps_and_parses_nack() {
+        let mut cache = ArqPacketCache::new();
+        cache.store(10, &[1, 2, 3]);
+        assert_eq!(cache.get(10), Some(&[1u8, 2, 3][..]));
+        assert_eq!(cache.get(11), None);
+
+        // Overwrite slot after full 64-packet wrap-around
+        cache.store(10 + ARQ_CACHE_SLOTS as u32, &[9, 8, 7, 6]);
+        assert_eq!(cache.get(10), None);
+        assert_eq!(cache.get(10 + ARQ_CACHE_SLOTS as u32), Some(&[9u8, 8, 7, 6][..]));
+
+        let mut nack = [0u8; 11];
+        nack[0..2].copy_from_slice(&MAGIC.to_le_bytes());
+        nack[2..6].copy_from_slice(&42u32.to_le_bytes());
+        nack[6..8].copy_from_slice(&99u16.to_le_bytes()); // clamps to max 4
+        nack[10] = FLAG_NACK;
+        assert_eq!(parse_nack_packet(&nack), Some((42, 4)));
+        nack[10] = FLAG_HELLO;
+        assert_eq!(parse_nack_packet(&nack), None);
     }
 }

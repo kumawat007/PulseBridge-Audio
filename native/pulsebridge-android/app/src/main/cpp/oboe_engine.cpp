@@ -27,7 +27,9 @@ constexpr uint16_t kMagic = 0x5042;      // "PB" little-endian
 constexpr uint8_t kFlagHello = 0x01;
 constexpr uint8_t kFlagOpus = 0x03;
 constexpr uint8_t kFlagPcm16 = 0x05;     // Lossless 48kHz/16-bit stereo (0ms codec delay)
+constexpr uint8_t kFlagNack = 0x06;      // Selective UDP ARQ retransmission request
 constexpr size_t kReorderSlots = 32;     // Power of 2 sequence window
+constexpr int kUdpRecvBufBytes = 1048576; // 1 MB (matching SonoBus)
 
 inline bool isPrivateOrLanIpv4(uint32_t networkOrderAddr) {
     const uint32_t ip = ntohl(networkOrderAddr);
@@ -150,10 +152,21 @@ public:
         pendingTrimFade_ = false;
         hL_.fill(0.0f);
         hR_.fill(0.0f);
+        errHist_.fill(0);
+        errHistIdx_ = 0;
+        errHistCount_ = 0;
         lastPacketFrames_ = 480; // 10ms default (studio profile)
+        const int64_t t0 = nowMs();
+        lastAutoEventMs_ = t0;
+        lastAutoStepDownMs_ = 0;
+        if (autoJitter_.load(std::memory_order_relaxed)) {
+            jitterMs_.store(35, std::memory_order_relaxed);
+            autoFloorMs_.store(25, std::memory_order_relaxed);
+        }
 
         rxPackets_.store(0, std::memory_order_relaxed);
         lostPackets_.store(0, std::memory_order_relaxed);
+        arqRecoveredPackets_.store(0, std::memory_order_relaxed);
         fecRecoveredPackets_.store(0, std::memory_order_relaxed);
         reorderedPackets_.store(0, std::memory_order_relaxed);
         underrunCount_.store(0, std::memory_order_relaxed);
@@ -188,7 +201,7 @@ public:
         }
         int reuse = 1;
         setsockopt(speakerSockFd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-        int rcvBuf = 524288;
+        int rcvBuf = kUdpRecvBufBytes;
         setsockopt(speakerSockFd_, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
         timeval tv{0, 5000}; // 5ms timeout drives timely reorder flush without premature PLC
         setsockopt(speakerSockFd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -250,7 +263,19 @@ public:
 
     void setMuted(bool muted) { muted_.store(muted, std::memory_order_relaxed); }
     void setVolume(int pct) { volumePct_.store(std::clamp(pct, 0, 200), std::memory_order_relaxed); }
-    void setJitterBufferMs(int ms) { jitterMs_.store(std::clamp(ms, 15, 100), std::memory_order_relaxed); }
+    // Pass ms == 0 to enable SonoBus-style Auto-Full adaptive jitter buffer (starts at 35ms)
+    void setJitterBufferMs(int ms) {
+        if (ms <= 0) {
+            autoJitter_.store(true, std::memory_order_relaxed);
+            jitterMs_.store(35, std::memory_order_relaxed);
+            autoFloorMs_.store(25, std::memory_order_relaxed);
+            lastAutoEventMs_ = nowMs();
+            lastAutoStepDownMs_ = 0;
+        } else {
+            autoJitter_.store(false, std::memory_order_relaxed);
+            jitterMs_.store(std::clamp(ms, 15, 100), std::memory_order_relaxed);
+        }
+    }
     void setOutputMode(int mode) {
         const int clamped = std::clamp(mode, 0, 2);
         const int prev = outputMode_.exchange(clamped, std::memory_order_relaxed);
@@ -280,7 +305,9 @@ public:
     int getLevelPercent() const { return levelX1000_.load(std::memory_order_relaxed) / 10; }
     int getRxPackets() const { return rxPackets_.load(std::memory_order_relaxed); }
     int getLostPackets() const { return lostPackets_.load(std::memory_order_relaxed); }
-    int getFecRecoveredPackets() const { return fecRecoveredPackets_.load(std::memory_order_relaxed); }
+    int getFecRecoveredPackets() const { return arqRecoveredPackets_.load(std::memory_order_relaxed); }
+    int getArqRecoveredPackets() const { return arqRecoveredPackets_.load(std::memory_order_relaxed); }
+    int getEffectiveJitterMs() const { return jitterMs_.load(std::memory_order_relaxed); }
     int getReorderedPackets() const { return reorderedPackets_.load(std::memory_order_relaxed); }
     int getUnderrunCount() const { return underrunCount_.load(std::memory_order_relaxed); }
     int getActiveCodecCode() const { return activeCodecCode_.load(std::memory_order_relaxed); } // 0=Wait, 1=Opus, 2=PCM16
@@ -382,8 +409,8 @@ private:
             for (int32_t f = 0; f < numFrames; ++f) {
                 fadeGain_ = std::max(0.0f, fadeGain_ - kFadeStep);
                 const float g = fadeGain_ * targetGain;
-                const float l = softLimit(hL_[2] * g);
-                const float r = softLimit(hR_[2] * g);
+                const float l = softLimit(hL_[1] * g);
+                const float r = softLimit(hR_[1] * g);
                 samples[f * 2] = l;
                 samples[f * 2 + 1] = r;
                 peak = std::max(peak, std::max(std::abs(l), std::abs(r)));
@@ -397,6 +424,7 @@ private:
                 pendingTrimFade_ = false;
                 primed_ = false;
                 driftStep_ = 1.0;
+                errHistCount_ = 0;
             }
             levelX1000_.store(static_cast<int>(std::min(1.0f, peak) * 1000.0f), std::memory_order_relaxed);
             return;
@@ -404,12 +432,12 @@ private:
 
         if (!primed_) {
             if (avail < jitterSamples) {
-                // Smoothly finish fading any residual sample down to zero instead of hard step!
+                // Smoothly finish fading any residual sample down to zero (holds hL_[1] matching Hermite t=0!)
                 for (int32_t f = 0; f < numFrames; ++f) {
                     fadeGain_ = std::max(0.0f, fadeGain_ - kFadeStep);
                     const float g = fadeGain_ * targetGain;
-                    samples[f * 2] = softLimit(hL_[2] * g);
-                    samples[f * 2 + 1] = softLimit(hR_[2] * g);
+                    samples[f * 2] = softLimit(hL_[1] * g);
+                    samples[f * 2 + 1] = softLimit(hR_[1] * g);
                 }
                 if (fadeGain_ <= 0.0001f) {
                     levelX1000_.store(0, std::memory_order_relaxed);
@@ -420,17 +448,26 @@ private:
             driftStep_ = 1.0;
         }
 
-        // Wide +/-15ms deadband keeps step == 1.0 (bit-clean). Beyond that, gently slew
-        // up to +/-0.0006 (+/-1 cent — completely inaudible) to absorb crystal clock drift.
-        const ssize_t error = static_cast<ssize_t>(avail) - static_cast<ssize_t>(jitterSamples);
+        // Snapcast-style median-filtered clock-drift lock:
+        // Ignore transient single-burst spikes; only slew up to +/-500 ppm (+/-0.86 cents)
+        // when the 9-callback median buffer error exceeds the +/-15ms deadband.
+        const ssize_t rawError = static_cast<ssize_t>(avail) - static_cast<ssize_t>(jitterSamples);
+        errHist_[errHistIdx_] = rawError;
+        errHistIdx_ = (errHistIdx_ + 1) % errHist_.size();
+        if (errHistCount_ < errHist_.size()) ++errHistCount_;
+        std::array<ssize_t, 9> sortedErr = errHist_;
+        const size_t mid = errHistCount_ / 2;
+        std::nth_element(sortedErr.begin(), sortedErr.begin() + mid, sortedErr.begin() + errHistCount_);
+        const ssize_t medianError = sortedErr[mid];
+
         const ssize_t deadband = static_cast<ssize_t>(48 * 15 * kChannels);
         double targetStep = 1.0;
-        if (error > deadband) {
-            const double excessMs = static_cast<double>(error - deadband) / (48.0 * kChannels);
-            targetStep = 1.0 + std::min(0.0006, excessMs * 0.000008);
-        } else if (error < -deadband) {
-            const double deficitMs = static_cast<double>(-error - deadband) / (48.0 * kChannels);
-            targetStep = 1.0 - std::min(0.0006, deficitMs * 0.000008);
+        if (medianError > deadband) {
+            const double excessMs = static_cast<double>(medianError - deadband) / (48.0 * kChannels);
+            targetStep = 1.0 + std::min(0.0005, excessMs * 0.000006);
+        } else if (medianError < -deadband) {
+            const double deficitMs = static_cast<double>(-medianError - deadband) / (48.0 * kChannels);
+            targetStep = 1.0 - std::min(0.0005, deficitMs * 0.000006);
         }
         driftStep_ += (targetStep - driftStep_) * 0.05;
 
@@ -636,6 +673,36 @@ private:
         }
     }
 
+    void sendNack(uint32_t startSeq, uint16_t count) {
+        if (!hasValidTargetIp_ || helloSockFd_ < 0) return;
+        uint8_t nack[11]{};
+        std::memcpy(nack, &kMagic, 2);
+        std::memcpy(nack + 2, &startSeq, 4);
+        const uint16_t clamped = std::clamp<uint16_t>(count, 1, 4);
+        std::memcpy(nack + 6, &clamped, 2);
+        nack[10] = kFlagNack;
+        sendto(
+            helloSockFd_,
+            nack,
+            sizeof(nack),
+            0,
+            reinterpret_cast<sockaddr*>(&destAddr_),
+            sizeof(destAddr_)
+        );
+    }
+
+    void notifyAutoJitterDrop(int64_t now) {
+        if (!autoJitter_.load(std::memory_order_relaxed)) return;
+        if ((now - lastAutoEventMs_) < 500) return; // Rate-limit: max 1 step-up per 500ms
+        int cur = jitterMs_.load(std::memory_order_relaxed);
+        const int next = std::min(85, cur + 10);
+        jitterMs_.store(next, std::memory_order_relaxed);
+        if (lastAutoStepDownMs_ > 0 && (now - lastAutoStepDownMs_) < 2000) {
+            autoFloorMs_.store(std::max(autoFloorMs_.load(std::memory_order_relaxed), next), std::memory_order_relaxed);
+        }
+        lastAutoEventMs_ = now;
+    }
+
     void runReceiverLoop() {
         std::array<ReorderSlot, kReorderSlots> slots{};
         uint8_t packet[2048];
@@ -644,12 +711,17 @@ private:
         uint32_t nextSeq = 0;
         uint32_t highestSeq = 0;
         int64_t waitStartMs = 0;
+        uint32_t lastNackSeq = 0;
+        uint16_t lastNackCount = 0;
+        int64_t lastNackSentMs = 0;
+        int prevUnderruns = 0;
 
         auto resetReorder = [&](uint32_t startSeq) {
             for (auto& s : slots) s.occupied = false;
             nextSeq = startSeq;
             highestSeq = startSeq;
             waitStartMs = 0;
+            lastNackCount = 0;
             initialized = true;
         };
 
@@ -733,13 +805,35 @@ private:
                             highestSeq = seq;
                         }
                         if (closingGap) {
-                            reorderedPackets_.fetch_add(1, std::memory_order_relaxed);
+                            if (lastNackCount > 0 &&
+                                static_cast<int32_t>(seq - lastNackSeq) >= 0 &&
+                                static_cast<int32_t>(seq - lastNackSeq) < static_cast<int32_t>(lastNackCount)) {
+                                arqRecoveredPackets_.fetch_add(1, std::memory_order_relaxed);
+                            } else {
+                                reorderedPackets_.fetch_add(1, std::memory_order_relaxed);
+                            }
                         }
                     }
                 }
             }
 
             if (!initialized) continue;
+
+            // SonoBus-style Auto-Full jitter control: react to real underruns & step down cleanly
+            const int64_t loopNow = nowMs();
+            const int curUnderruns = underrunCount_.load(std::memory_order_relaxed);
+            if (curUnderruns > prevUnderruns) {
+                prevUnderruns = curUnderruns;
+                notifyAutoJitterDrop(loopNow);
+            } else if (autoJitter_.load(std::memory_order_relaxed) && (loopNow - lastAutoEventMs_) >= 10000) {
+                const int curJit = jitterMs_.load(std::memory_order_relaxed);
+                const int floorJit = autoFloorMs_.load(std::memory_order_relaxed);
+                if (curJit > floorJit) {
+                    jitterMs_.store(std::max(floorJit, curJit - 5), std::memory_order_relaxed);
+                    lastAutoStepDownMs_ = loopNow;
+                }
+                lastAutoEventMs_ = loopNow;
+            }
 
             // Drain in-order packets and apply real Opus In-Band FEC / PLC on missing gaps
             while (true) {
@@ -761,11 +855,19 @@ private:
                 const int64_t now = nowMs();
                 if (waitStartMs == 0) {
                     waitStartMs = now;
+                    // Fire immediate 1-shot selective ARQ NACK so missing packet arrives before PLC
+                    const uint16_t askCount = static_cast<uint16_t>(std::clamp<int32_t>(gapAhead, 1, 4));
+                    if (nextSeq != lastNackSeq || (now - lastNackSentMs) >= 12) {
+                        sendNack(nextSeq, askCount);
+                        lastNackSeq = nextSeq;
+                        lastNackCount = askCount;
+                        lastNackSentMs = now;
+                    }
                     break;
                 }
                 const int64_t pktMs = std::max(5, lastPacketFrames_ / 48);
                 const int64_t targetJitter = jitterMs_.load(std::memory_order_relaxed);
-                const int64_t maxWaitMs = std::clamp<int64_t>(std::max<int64_t>(pktMs * 2 + 10, targetJitter - 5), 18, 60);
+                const int64_t maxWaitMs = std::clamp<int64_t>(std::max<int64_t>(pktMs * 2 + 12, targetJitter - 5), 24, 70);
                 if ((now - waitStartMs) < maxWaitMs && gapAhead < 8) {
                     break;
                 }
@@ -783,6 +885,7 @@ private:
                     speakerRing_.push(pcm, zeroSamples);
                 }
                 lostPackets_.fetch_add(1, std::memory_order_relaxed);
+                notifyAutoJitterDrop(now);
 
                 cur.occupied = false;
                 ++nextSeq;
@@ -815,13 +918,16 @@ private:
     std::atomic<bool> externalOutputAllowed_{false};
     std::atomic<int> preferredDeviceId_{0};
     std::atomic<int> volumePct_{100};
-    std::atomic<int> jitterMs_{40};
+    std::atomic<bool> autoJitter_{true};
+    std::atomic<int> jitterMs_{35};
+    std::atomic<int> autoFloorMs_{25};
     std::atomic<int> outputMode_{0}; // 0=Auto (BT Safe/Wired LL), 1=Safe (OpenSL ES), 2=Low-Latency
     std::atomic<bool> activeOutputIsBt_{true};
     std::atomic<int> levelX1000_{0};
 
     std::atomic<int> rxPackets_{0};
     std::atomic<int> lostPackets_{0};
+    std::atomic<int> arqRecoveredPackets_{0};
     std::atomic<int> fecRecoveredPackets_{0};
     std::atomic<int> reorderedPackets_{0};
     std::atomic<int> underrunCount_{0};
@@ -842,6 +948,11 @@ private:
     double fracPhase_ = 0.0;
     double driftStep_ = 1.0;
     float fadeGain_ = 0.0f;
+    int64_t lastAutoEventMs_ = 0;
+    int64_t lastAutoStepDownMs_ = 0;
     std::array<float, 4> hL_{};
     std::array<float, 4> hR_{};
+    std::array<ssize_t, 9> errHist_{};
+    size_t errHistIdx_ = 0;
+    size_t errHistCount_ = 0;
 };

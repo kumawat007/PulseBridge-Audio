@@ -4,8 +4,9 @@ mod windows_audio_policy;
 
 use audio_engine::{
     list_playback_devices, spawn_hello_listener, spawn_pc_speaker_sender,
-    spawn_phone_mic_receiver, AudioQualityProfile, BridgeMode, PlaybackDeviceInfo,
+    spawn_phone_mic_receiver, AudioQualityProfile, BridgeMode, NackQueue, PlaybackDeviceInfo,
 };
+use std::collections::VecDeque;
 use discovery::{get_preferred_lan_ips, MdnsAdvertiser};
 use serde::Serialize;
 use std::sync::{
@@ -125,6 +126,7 @@ fn start_bridge(
     }
 
     let mut handles = Vec::new();
+    let nack_queue: NackQueue = Arc::new(Mutex::new(VecDeque::with_capacity(16)));
     let explicit_ip = match phone_ip
         .as_deref()
         .map(str::trim)
@@ -168,6 +170,7 @@ fn start_bridge(
             Arc::clone(&state.volume_pct),
             Arc::clone(&state.muted),
             Arc::clone(&state.detected_phone_ip),
+            Arc::clone(&nack_queue),
         )?;
         handles.push(hello_handle);
     }
@@ -185,6 +188,7 @@ fn start_bridge(
             Arc::clone(&state.level_x1000),
             Arc::clone(&state.tx_packets),
             Arc::clone(&state.last_error),
+            Arc::clone(&nack_queue),
         )?;
         handles.push(tx_handle);
     }

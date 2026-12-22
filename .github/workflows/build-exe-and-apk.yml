@@ -164,12 +164,13 @@ jobs:
             - **`SETUP-GUIDE.txt`** — Quick setup guide
             - **`SHA256SUMS.txt`** — Verify file integrity (SHA-256)
 
-            ### What's New in v2.1.0 (Zero-Noise Studio Engine — AudioRelay Deep-Analysis Upgrade)
-            - **Eliminated Opus music distortion:** Disabled `libopus` `inband_fec=1` in pure Music mode (which forced CELT music down into SILK/Hybrid speech mode and injected LBRR distortion) and removed bogus `decode_fec=1` calls on CELT packets. Now pure **Fullband CELT Music VBR (`510 kbps`, complexity 10)** + Lossless PCM16!
-            - **Eliminated pops, clicks & warble:** Added **4-point Hermite cubic interpolation**, **±15 ms deadband** + **±1 cent smoothed drift**, **1.33 ms cosine fade-out/fade-in** on underruns and stall trims (instead of freezing DC then slamming to zero), **persistent-phase Windows resampler** (kills 100 Hz buzz on non-48 kHz devices), **Windows 1 ms timer pacing** (`timeBeginPeriod(1)`), and **Windows soft-limiter + rounded PCM16** (stops clipping at Bridge Gain > 100%)
-            - **Bluetooth TWS & OEM anti-crackle output path:** `Auto BT Safe` opens Bluetooth with `PerformanceMode::None` + `burst×4` (`≥40 ms` floor) instead of glitchy low-latency fast-paths, plus a 1-tap **`Safe OpenSL ES`** mode (matching AudioRelay's Xiaomi/Infinix/Samsung static fix) and **`20ms / 40ms / 65ms`** jitter presets
-            - **Honest live telemetry:** Added real `Underrun` counter alongside `xRuns`, `RX`, `Reorder`, and `Lost`, plus adaptive reorder wait timeout so late packets aren't falsely treated as lost
-            - *(Includes all v2.0.2 fixes: strict CSP external `styles.css`/`app.js`, scoped Private/Domain + Public UDP `59150,5353` firewall, IP session lock, `allowBackup="false"`, zero Shizuku / Developer Mode / mic permission.)*
+            ### What's New in v2.2.0 (Final Upgrade — Studio Reference Engine)
+            Combining verified best practices from **Snapcast**, **SonoBus**, **AudioRelay**, **Google Oboe**, and **Microsoft Core Audio**:
+            - **Windows `MMCSS "Pro Audio"` Thread Priority (`avrt.dll`) + `1 MB` UDP Send/Recv Buffers:** Protects real-time audio encoding from browser/game CPU spikes and absorbs Wi-Fi bursts
+            - **Selective UDP `ARQ` Retransmission (`FLAG_NACK = 0x06`):** 64-slot zero-alloc Windows packet cache rescues dropped Wi-Fi packets over LAN before PLC ever fires (live **`ARQ`** recovery counter on Android)
+            - **SonoBus-Style `Auto-Full` Adaptive Jitter Buffer (new default!):** Starts at `35 ms`, auto-steps `+10 ms` on real drops/underruns (locking floor if drops repeat within `2 s`), and gently steps `-5 ms` down after `10 s` clean
+            - **Snapcast-Style Median-Filtered Clock-Drift Lock + `hL_[1]` Fade Fix:** 9-sample median filter ignores transient Wi-Fi spikes; caps smooth Hermite drift strictly to **`±500 ppm` (`±0.86 cents`)** and fixes the 1-sample fade-hold offset
+            - *(Includes everything from v2.0–v2.1: pure CELT `510 kbps` VBR + Lossless PCM16, `1 ms` Windows timer pacing, soft-limiter, continuous-phase Hermite PC resampler, `Auto BT Safe` + `Safe OpenSL ES`, strict Tauri CSP, scoped firewall, IP session lock, `allowBackup="false"`, zero Shizuku / Developer Mode / mic permission.)*
 
             ### Setup Tip
             Works out of the box on Home Wi-Fi — setting Windows Wi-Fi to **Private** is still recommended.

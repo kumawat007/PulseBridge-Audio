@@ -32,12 +32,14 @@
 
 ---
 
-## Why v2.1.0 Sounds Studio-Clean (Zero-Noise Engine)
+## Why v2.2.0 Is the Final Studio Engine
 
-- **Pure CELT Music Opus (`510 kbps` VBR) + Lossless PCM16:** Fixed `libopus` `FEC=1` forcing music down into speech-mode SILK/LBRR distortion — now pure 20 kHz stereo CELT with complexity 10 and zero metallic warble.
-- **Click-Free Hermite DSP & Gentle Clock-Drift Lock:** Replaced linear resampling and sudden step-jumps with **4-point Hermite cubic interpolation**, **±15 ms deadband**, **±1 cent smoothed drift**, **1.33 ms cosine fade-out/in** on underruns/trims, and **Windows 1 ms timer pacing** (`timeBeginPeriod(1)`) + **continuous-phase PC resampler** + **soft-limiter** before encoding.
-- **AudioRelay-Inspired Bluetooth Safe Output:** Auto-uses `AAudio` safe buffer (`burst×4`, `≥40ms` floor) on Bluetooth TWS instead of glitchy low-latency fast-paths, plus a 1-tap **`Safe (OpenSL ES)`** toggle to kill OEM crackle/static on Xiaomi, Infinix, and Samsung phones.
-- **Best-Effort DSCP EF (`0xB8`) + Strict CSP & Private Wi-Fi Lock:** Zero inline JS/CSS in Windows UI (`script-src 'self'; style-src 'self'`), scoped firewall (`Private/Domain` + UDP `59150,5353` only on `Public`), LAN/Tailscale session IP lock, and Android `allowBackup="false"`.
+- **Pure CELT Music Opus (`510 kbps` VBR) + Lossless PCM16:** Full 20 kHz stereo bandwidth, complexity 10, zero speech-mode FEC distortion, and soft-limiter headroom up to `200%`.
+- **Windows `MMCSS "Pro Audio"` + `1 ms` Pacing + `1 MB` UDP Buffers:** Elevates the Windows encoder thread above browser/game CPU spikes, smooths packet rhythm, and absorbs Wi-Fi bursts cleanly.
+- **Selective UDP `ARQ` Retransmission (`NACK`) + 32-Slot Reorder:** Rescues dropped Wi-Fi packets in real time over LAN before packet-loss concealment ever fires (`ARQ` counter shown live on Android).
+- **SonoBus-Style `Auto-Full` Adaptive Jitter + Snapcast Median Drift Lock:** Automatically widens on real drops (`+10 ms`), locks floor on repeat drops, tightens cleanly after `10 s` silent-clean, and uses a 9-sample median filter with `±500 ppm` (`±0.86 cents`) Hermite cubic drift + cosine fade-out/in.
+- **AudioRelay-Style Bluetooth Output Safety:** **`Auto BT Safe`** (`burst×4`, `≥40 ms` floor on TWS) + 1-tap **`Safe OpenSL ES`** to fix OEM static/crackle on Xiaomi, Infinix, and Samsung phones.
+- **Hardened & Minimal:** Strict Tauri CSP (zero inline JS/CSS), scoped firewall (`Private/Domain` + UDP `59150,5353` only on `Public`), LAN/Tailscale IP lock, Android `allowBackup="false"`, zero Shizuku / Developer Mode / mic permission.
 - **TWS Earbud Polish** — Always stays in **HD Stereo A2DP / LE Audio** (zero mic permission), auto-recovers after earbud disconnect/reconnect, supports earbud touch Pause/Play without dropping the stream, and soft-limits volume up to `200%`.
 
 ---

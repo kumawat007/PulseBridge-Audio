@@ -71,8 +71,9 @@ class AudioRelayService : Service() {
         val pcIp = (intent?.getStringExtra(EXTRA_PC_IP) ?: prefs.getString("pc_ip", "")).orEmpty().trim()
         val controlPort = intent?.getIntExtra(EXTRA_CONTROL_PORT, 59150) ?: 59150
         val speakerPort = intent?.getIntExtra(EXTRA_SPEAKER_PORT, 59151) ?: 59151
-        val jitterMs = (intent?.getIntExtra(EXTRA_JITTER_MS, prefs.getInt("jitter_ms", 40))
-            ?: prefs.getInt("jitter_ms", 40)).coerceIn(15, 100)
+        val rawJitter = intent?.getIntExtra(EXTRA_JITTER_MS, prefs.getInt("jitter_ms", 0))
+            ?: prefs.getInt("jitter_ms", 0)
+        val jitterMs = if (rawJitter <= 0) 0 else rawJitter.coerceIn(15, 100)
         val outputMode = (intent?.getIntExtra(EXTRA_OUTPUT_MODE, prefs.getInt("output_mode", 0))
             ?: prefs.getInt("output_mode", 0)).coerceIn(0, 2)
         val useAudioFocus = intent?.getBooleanExtra(EXTRA_AUDIO_FOCUS, prefs.getBoolean("audio_focus", true))
