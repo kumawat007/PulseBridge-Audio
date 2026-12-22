@@ -125,6 +125,7 @@ fn start_bridge(
     }
 
     let mut handles = Vec::new();
+    let explicit_ip = phone_ip.filter(|s| !s.trim().is_empty());
 
     if parsed_mode == BridgeMode::PhoneAsMic || parsed_mode == BridgeMode::Both {
         // Never route incoming Phone Mic back into the exact VB-Cable loop being captured for PC->Phone
@@ -149,6 +150,7 @@ fn start_bridge(
     } else if parsed_mode == BridgeMode::PhoneAsSpeaker {
         let hello_handle = spawn_hello_listener(
             AUDIO_MIC_PORT,
+            explicit_ip.clone(),
             Arc::clone(&state.running),
             Arc::clone(&state.volume_pct),
             Arc::clone(&state.muted),
@@ -158,7 +160,6 @@ fn start_bridge(
     }
 
     if parsed_mode == BridgeMode::PhoneAsSpeaker || parsed_mode == BridgeMode::Both {
-        let explicit_ip = phone_ip.filter(|s| !s.trim().is_empty());
         let tx_handle = spawn_pc_speaker_sender(
             explicit_ip,
             Arc::clone(&state.detected_phone_ip),

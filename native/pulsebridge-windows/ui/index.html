@@ -10,9 +10,6 @@
     h1 { margin: 0 0 2px; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; }
     p { margin: 0 0 12px; color: #475569; font-size: 12.5px; }
     .card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 14px; margin-bottom: 12px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04); }
-    .seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; background: #f1f5f9; padding: 4px; border-radius: 11px; }
-    .seg button { border: 0; background: transparent; color: #475569; border-radius: 8px; padding: 7px 6px; font-size: 11.5px; font-weight: 600; cursor: pointer; }
-    .seg button.active { background: #ffffff; color: #0f172a; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); }
     .mute-btn { border: 1px solid #e2e8f0; background: #f8fafc; color: #334155; border-radius: 10px; padding: 7px 12px; font-size: 12px; font-weight: 600; cursor: pointer; }
     .primary { width: 100%; border: 0; border-radius: 13px; padding: 13px; font-size: 15px; font-weight: 700; cursor: pointer; background: #059669; color: #ffffff; margin-top: auto; }
     .primary.stop { background: #dc2626; color: #ffffff; }
@@ -41,8 +38,8 @@
 
   <div class="card">
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-      <span style="font-size:11.5px; color:#065f46; background:#ecfdf5; border:1px solid #a7f3d0; padding:3px 9px; border-radius:999px; font-weight:600;">Pure HD+ Stereo A2DP · DSCP EF QoS</span>
-      <span style="font-size:11px; color:#64748b; font-weight:600;">v2.0</span>
+      <span style="font-size:11.5px; color:#065f46; background:#ecfdf5; border:1px solid #a7f3d0; padding:3px 9px; border-radius:999px; font-weight:600;">Pure HD+ Stereo A2DP · Private Wi-Fi Lock</span>
+      <span style="font-size:11px; color:#64748b; font-weight:600;">v2.0.1</span>
     </div>
 
     <div class="ip-pill">
@@ -99,7 +96,7 @@
     <div class="bar-bg"><div id="level" class="bar-fill"></div></div>
     <div class="stats">
       <span id="tx-stats">Sent to phone: 0 pkts</span>
-      <span id="rx-stats">Mic received: 0 pkts</span>
+      <span id="lock-stats">Wi-Fi Lock: Ready</span>
     </div>
     <div class="row">
       <span style="font-size:12px; color:#334155; font-weight:500; min-width:96px;">Bridge Gain (<span id="vol-pct">100%</span>)</span>
@@ -147,8 +144,7 @@
       } catch {}
     }
 
-    function setMode(next) {
-      mode = 'speaker';
+    function resetStatusText() {
       document.getElementById('status').textContent = 'Pure PC Audio → Phone Bluetooth TWS (No Shizuku · No Dev Mode)';
     }
 
@@ -211,7 +207,7 @@
         active = false;
         btn.textContent = 'Start Audio';
         btn.classList.remove('stop');
-        setMode(mode);
+        resetStatusText();
       }
     }
 
@@ -249,7 +245,9 @@
         }
         document.getElementById('level').style.width = Math.min(100, s.level || 0) + '%';
         document.getElementById('tx-stats').textContent = `Sent to phone: ${s.tx_packets || 0} pkts`;
-        document.getElementById('rx-stats').textContent = `Mic received: ${s.rx_packets || 0} pkts`;
+        document.getElementById('lock-stats').textContent = s.detected_phone_ip
+          ? `Locked: ${s.detected_phone_ip}`
+          : (active ? 'Wi-Fi Lock: Waiting' : 'Wi-Fi Lock: Ready');
 
         if (s.detected_phone_ip) {
           const phoneInput = document.getElementById('phone-ip');
@@ -267,7 +265,7 @@
         if (typeof s.virtual_cable_available === 'boolean') {
           const sub = document.getElementById('silence-sub');
           if (s.virtual_cable_available) {
-            sub.textContent = 'Uses VB-Audio Virtual Cable while streaming, restores BenQ/Realtek speakers on Stop';
+            sub.textContent = 'Uses VB-Audio Virtual Cable while streaming, restores your PC speakers on Stop';
           } else {
             sub.textContent = 'VB-Audio Virtual Cable not found — install VB-Cable to mute PC monitor speakers';
           }

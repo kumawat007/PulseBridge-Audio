@@ -15,8 +15,8 @@ android {
         applicationId = "com.pulsebridge.audio"
         minSdk = 27
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 3
+        versionName = "2.0.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -30,11 +30,40 @@ android {
         }
     }
 
+    val releaseStorePath = System.getenv("PULSEBRIDGE_KEYSTORE_PATH")
+        ?: (project.findProperty("PULSEBRIDGE_KEYSTORE_PATH") as String?)
+    val releaseStorePassword = System.getenv("PULSEBRIDGE_KEYSTORE_PASSWORD")
+        ?: (project.findProperty("PULSEBRIDGE_KEYSTORE_PASSWORD") as String?)
+    val releaseKeyAlias = System.getenv("PULSEBRIDGE_KEY_ALIAS")
+        ?: (project.findProperty("PULSEBRIDGE_KEY_ALIAS") as String?)
+    val releaseKeyPassword = System.getenv("PULSEBRIDGE_KEY_PASSWORD")
+        ?: (project.findProperty("PULSEBRIDGE_KEY_PASSWORD") as String?)
+    val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
+        file(releaseStorePath).exists() &&
+        !releaseStorePassword.isNullOrBlank() &&
+        !releaseKeyAlias.isNullOrBlank() &&
+        !releaseKeyPassword.isNullOrBlank()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStorePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

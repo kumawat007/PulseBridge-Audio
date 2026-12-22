@@ -80,6 +80,23 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.11.1
+      - name: Configure optional Release Keystore signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/pulsebridge-release.jks"
+            echo "PULSEBRIDGE_KEYSTORE_PATH=$RUNNER_TEMP/pulsebridge-release.jks" >> "$GITHUB_ENV"
+            echo "PULSEBRIDGE_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "PULSEBRIDGE_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "PULSEBRIDGE_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Release keystore configured."
+          else
+            echo "No release keystore secrets set — using default Android debug signing."
+          fi
       - name: Build Signed Release Android APK
         working-directory: native/pulsebridge-android
         run: gradle assembleRelease --no-daemon --console=plain
@@ -147,12 +164,15 @@ jobs:
             - **`SETUP-GUIDE.txt`** — Quick setup guide
             - **`SHA256SUMS.txt`** — Verify file integrity (SHA-256)
 
-            ### What's New in v2.0.0
-            - **Google Oboe 1.9.3 (`AAudio`, `Float32`):** Zero extra quantization into Android's mixer, `SpatializationBehavior::Never` for clean stereo imaging, `DefaultStreamValues` hardware-matched rate/burst, and dynamic **`LatencyTuner`** with live xRun/Buffer/FEC telemetry + `Re-Tune` button
-            - **Lossless PCM16 (`0ms` Codec Delay) + HD+ Opus Studio (`510 kbps`, Music, Complexity 10):** Full 20 kHz stereo bandwidth
-            - **32-Slot UDP Reorder Buffer + Real Opus In-Band FEC (`decode_fec = 1`) + DSCP EF (`0xB8`) Wi-Fi QoS:** Eliminates out-of-order Wi-Fi clicks and recovers dropped packets cleanly
-            - **Zero Shizuku · Zero Developer Mode · Zero Mic Permission:** Pure A2DP / LE Audio stereo playback, smaller cleaner APK, Play-Protect friendly
-            - **TWS Polish & Background Survival:** Auto-reconnect recovery, earbud touch Pause/Play (`MediaSession`), `START_STICKY` restore, soft-limiter up to `200%` boost, remote Windows TX volume
+            ### What's New in v2.0.1 (Personal Wi-Fi Hardening & Polish)
+            - **Private Wi-Fi Session Lock:** Windows `FLAG_CONTROL` and auto-detect lock strictly to the first RFC 1918 / Tailscale phone IP (or your explicitly typed IP) — blocks public IPs and prevents other Wi-Fi devices from hijacking volume/mute
+            - **Android Sender IP Lock:** Locks incoming audio on UDP `59151` to your selected PC IP (or first private LAN sender) to reject rogue audio injection
+            - **Tighter Defaults:** Windows Firewall rule scoped to `profile=private,domain` (blocks unsolicited Public Wi-Fi exposure), Android `allowBackup="false"`, strict Tauri WebView CSP, and optional GitHub Secrets Release Keystore signing support
+            - **Clean UI:** Removed leftover `"Mic received"` and hardcoded speaker label text from Windows v2 UI
+            - *(Includes everything from v2.0.0: Google Oboe 1.9.3 `Float32`, `LatencyTuner`, `SpatializationBehavior::Never`, Lossless PCM16, Opus Studio `510 kbps` + In-Band FEC, 32-slot UDP reorder buffer, DSCP EF QoS, zero Shizuku / Developer Mode / mic permission.)*
+
+            ### Setup Tip
+            Use on your **Home / Private Wi-Fi** (set Windows Wi-Fi network profile to **Private** in Settings → Network → Wi-Fi).
 
             ### Honest Bluetooth Latency Note
             PulseBridge Wi-Fi adds only ~15–25 ms. Real-world wireless delay depends on earbud codec (`LC3 ~40ms`, `aptX ~100ms`, `AAC ~150ms`, `SBC ~200ms`).

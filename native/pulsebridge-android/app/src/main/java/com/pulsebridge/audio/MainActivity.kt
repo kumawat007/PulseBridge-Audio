@@ -381,7 +381,7 @@ fun PulseBridgeV2Screen(
                     shape = RoundedCornerShape(999.dp)
                 ) {
                     Text(
-                        text = "v2.0",
+                        text = "v2.0.1",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color(0xFF065F46),

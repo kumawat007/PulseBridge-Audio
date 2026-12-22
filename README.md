@@ -26,17 +26,18 @@
 
 ## Setup in 3 Easy Steps
 
-1. **Windows PC:** Install & open **`PulseBridge-Windows-Setup.exe`**. Keep **Quality** = `HD+ Opus Studio (510 kbps)` *(or `Lossless PCM16` on strong 5GHz Wi-Fi / USB tethering)*. Keep **`Silence PC Monitor Speakers`** checked *(uses free [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) to mute monitor/laptop speakers while streaming, auto-restores on Stop)*. Click **`Start Audio`**.
+1. **Windows PC:** Install & open **`PulseBridge-Windows-Setup.exe`** *(make sure your home Wi-Fi is set to **Private** in Windows Settings → Network → Wi-Fi — the firewall rule blocks Public Wi-Fi by default)*. Keep **Quality** = `HD+ Opus Studio (510 kbps)` *(or `Lossless PCM16` on strong 5GHz Wi-Fi / USB tethering)*. Keep **`Silence PC Monitor Speakers`** checked *(uses free [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) to mute monitor/laptop speakers while streaming, auto-restores on Stop)*. Click **`Start Audio`**.
 2. **Android Phone:** Install **`PulseBridge-Android.apk`** and connect your **Bluetooth TWS** (or wired/USB headphones). Tap **`Fix Background Run`** → **Allow** so audio keeps playing with the screen off.
 3. **Connect:** Tap your PC's Wi-Fi IP (auto-discovered) → **`Connect & Start`**. No Shizuku, no Developer Options, no USB cable needed!
 
 ---
 
-## Why v2.0.0 Sounds So Good
+## Why v2.0.1 Is Built for Personal Wi-Fi
 
 - **True Native Google Oboe 1.9.3 (`AAudio`, `Float32`)** — Feeds 32-bit float audio straight into Android's mixer with **zero extra quantization**, `SpatializationBehavior::Never` (clean un-smeared stereo), and dynamic **`LatencyTuner`**.
 - **Lossless PCM16 (`0ms` Codec Delay) + HD+ Opus Studio (`510 kbps` Music)** — Full 20 kHz stereo bandwidth, complexity 10, **32-slot UDP packet reorder buffer**, and **real Opus In-Band FEC (`decode_fec = 1`)** to eliminate Wi-Fi clicks and pops.
 - **DSCP EF (`0xB8`) Wi-Fi Priority** — Tags PC audio packets for low-delay router scheduling ahead of downloads.
+- **Private Wi-Fi Session Lock** — Windows Firewall restricted to `Private` / `Domain` networks, incoming PC/phone UDP streams locked to private LAN / Tailscale IPs and your connected device, `allowBackup="false"`, and strict Tauri WebView CSP.
 - **TWS Earbud Polish** — Always stays in **HD Stereo A2DP / LE Audio** (zero mic permission), auto-recovers after earbud disconnect/reconnect, supports earbud touch Pause/Play without dropping the stream, and soft-limits volume up to `200%`.
 
 ---
@@ -58,9 +59,9 @@ PulseBridge Wi-Fi adds only **~15–25 ms**. Total wireless delay depends on the
 
 ## Safety & Privacy
 
-- **100% Local Wi-Fi Only:** Zero cloud servers, zero accounts, zero ads, zero tracking.
-- **Minimal Permissions:** No Microphone permission, no Shizuku, no hidden APIs, no Developer Mode.
-- **Open Source (MIT):** Verify downloads with `SHA256SUMS.txt` (`Get-FileHash <file> -Algorithm SHA256` on Windows or `sha256sum <file>` on Linux/Termux). Because binaries are free self-signed builds, Windows SmartScreen or Android may show an "Unknown publisher / source" prompt.
+- **100% Local Private Wi-Fi Only:** Zero cloud servers, zero accounts, zero ads, zero tracking. Designed for **home/private Wi-Fi** (audio is low-latency unencrypted UDP locked to your paired LAN IP — do not use on untrusted public cafe/hotel Wi-Fi).
+- **Minimal Permissions & Hardening:** No Microphone permission, no Shizuku, no hidden APIs, no Developer Mode, Android `allowBackup="false"`, strict Tauri CSP, and Windows Firewall scoped to `Private`/`Domain`.
+- **Open Source (MIT):** Verify downloads with `SHA256SUMS.txt` (`Get-FileHash <file> -Algorithm SHA256` on Windows or `sha256sum <file>` on Linux/Termux). Unsigned/debug-signed free builds may show a SmartScreen or Play Protect notice; maintainers can enable persistent release signing via GitHub Actions Secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`).
 
 ---
 

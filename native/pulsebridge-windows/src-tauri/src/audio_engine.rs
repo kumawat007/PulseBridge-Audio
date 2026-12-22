@@ -6,7 +6,7 @@ use audiopus::{
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::{traits::*, HeapRb};
 use serde::Serialize;
-use std::net::UdpSocket;
+use std::net::{IpAddr, UdpSocket};
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
 use std::sync::{
@@ -229,10 +229,47 @@ fn handle_control_packet(packet: &[u8], volume_pct: &Arc<AtomicU32>, muted: &Arc
     }
 }
 
-/// Lightweight listener used in Speaker-Only mode so Windows still auto-detects the phone IP
-/// and handles remote volume/mute control packets from Android
+pub fn is_allowed_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || (a == 100 && (64..=127).contains(&b)) // Tailscale / CGNAT
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub fn accept_peer_ip(
+    expected_ip: Option<&str>,
+    locked_ip: &mut Option<String>,
+    src_ip: IpAddr,
+) -> bool {
+    let src_str = src_ip.to_string();
+    if let Some(target) = expected_ip.map(str::trim).filter(|s| !s.is_empty()) {
+        return src_str == target;
+    }
+    if !is_allowed_lan_ip(src_ip) {
+        return false;
+    }
+    match locked_ip {
+        Some(existing) => existing == &src_str,
+        None => {
+            *locked_ip = Some(src_str);
+            true
+        }
+    }
+}
+
+/// Lightweight listener used in Speaker-Only mode so Windows auto-detects the phone IP
+/// and handles remote volume/mute control packets while rejecting other Wi-Fi devices.
 pub fn spawn_hello_listener(
     bind_port: u16,
+    expected_phone_ip: Option<String>,
     running: Arc<AtomicBool>,
     volume_pct: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
@@ -244,9 +281,13 @@ pub fn spawn_hello_listener(
 
     let handle = thread::spawn(move || {
         let mut packet = [0u8; 64];
+        let mut locked_ip: Option<String> = None;
         while running.load(Ordering::Relaxed) {
             if let Ok((len, src_addr)) = socket.recv_from(&mut packet) {
                 if len >= 11 && u16::from_le_bytes([packet[0], packet[1]]) == MAGIC {
+                    if !accept_peer_ip(expected_phone_ip.as_deref(), &mut locked_ip, src_addr.ip()) {
+                        continue;
+                    }
                     let src_ip = src_addr.ip().to_string();
                     if let Ok(mut guard) = detected_phone_ip.lock() {
                         if guard.as_deref() != Some(src_ip.as_str()) {
@@ -764,5 +805,33 @@ mod packet_v2_tests {
         assert_eq!(s0, 0);
         assert_eq!(s3, 32767);
         assert_eq!(s4, -32767);
+    }
+
+    #[test]
+    fn allowed_lan_ip_rejects_public_addresses() {
+        assert!(is_allowed_lan_ip("192.168.1.42".parse().unwrap()));
+        assert!(is_allowed_lan_ip("10.0.0.5".parse().unwrap()));
+        assert!(is_allowed_lan_ip("172.20.10.2".parse().unwrap()));
+        assert!(is_allowed_lan_ip("100.64.0.9".parse().unwrap()));
+        assert!(is_allowed_lan_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_allowed_lan_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_allowed_lan_ip("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn accept_peer_ip_locks_session_and_enforces_explicit_target() {
+        let mut locked = None;
+        let phone1: IpAddr = "192.168.1.10".parse().unwrap();
+        let rogue: IpAddr = "192.168.1.99".parse().unwrap();
+        let public: IpAddr = "8.8.8.8".parse().unwrap();
+
+        assert!(!accept_peer_ip(None, &mut locked, public));
+        assert!(accept_peer_ip(None, &mut locked, phone1));
+        assert!(!accept_peer_ip(None, &mut locked, rogue));
+        assert!(accept_peer_ip(None, &mut locked, phone1));
+
+        let mut locked2 = None;
+        assert!(!accept_peer_ip(Some("192.168.1.10"), &mut locked2, rogue));
+        assert!(accept_peer_ip(Some("192.168.1.10"), &mut locked2, phone1));
     }
 }
