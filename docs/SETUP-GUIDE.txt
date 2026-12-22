@@ -1,4 +1,4 @@
-PulseBridge Audio v2.0.1 — Pure PC to Bluetooth TWS (Personal Wi-Fi Hardened)
+PulseBridge Audio v2.0.2 — Pure PC to Bluetooth TWS (Personal Wi-Fi Hardened)
 ====================================================================================
 
 Files in this release:
@@ -13,8 +13,8 @@ Files in this release:
 ------------------------------------------------------------------------------------
 1. Windows PC Setup
 ------------------------------------------------------------------------------------
-1) Install & open "PulseBridge-Windows-Setup.exe" (adds Private/Domain Windows Firewall rule).
-   Tip: Set your home Wi-Fi to "Private" in Windows Settings -> Network -> Wi-Fi.
+1) Install & open "PulseBridge-Windows-Setup.exe" (adds Private/Domain + scoped Public UDP 59150/5353 firewall rules).
+   Tip: Setting your home Wi-Fi to "Private" in Windows Settings -> Network -> Wi-Fi is still recommended.
 2) Choose Quality:
    - HD+ Opus Studio (510 kbps Music · 10ms) — Recommended for Bluetooth TWS
    - Lossless PCM16 (48kHz Stereo · 0ms Codec) — Best on strong 5GHz Wi-Fi / USB

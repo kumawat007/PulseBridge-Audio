@@ -2588,7 +2588,7 @@ dependencies = [
 
 [[package]]
 name = "pulsebridge-desktop"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "audiopus",
  "cpal",

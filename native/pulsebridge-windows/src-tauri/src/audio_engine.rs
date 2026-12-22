@@ -834,4 +834,37 @@ mod packet_v2_tests {
         assert!(!accept_peer_ip(Some("192.168.1.10"), &mut locked2, rogue));
         assert!(accept_peer_ip(Some("192.168.1.10"), &mut locked2, phone1));
     }
+
+    #[test]
+    fn opus_profiles_encode_and_decode_roundtrip() {
+        let mut decoder = OpusDecoder::new(SampleRate::Hz48000, Channels::Stereo)
+            .expect("create opus decoder");
+        let mut packet = [0u8; 2048];
+        let mut decoded = [0f32; MAX_FRAME_SAMPLES];
+
+        for name in ["studio", "low_latency", "stable"] {
+            let p = AudioQualityProfile::from_name(Some(name));
+            let mut enc = OpusEncoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio)
+                .expect("create opus encoder");
+            enc.set_bitrate(Bitrate::BitsPerSecond(p.bitrate_bps)).expect("set bitrate");
+            enc.set_signal(Signal::Music).expect("set signal music");
+            enc.set_bandwidth(Bandwidth::Fullband).expect("set fullband");
+            enc.set_complexity(10).expect("set complexity 10");
+            enc.set_inband_fec(true).expect("set inband fec");
+            enc.set_packet_loss_perc(p.packet_loss_perc).expect("set loss perc");
+            enc.set_vbr(false).expect("set cbr");
+
+            let frame_samples = p.frame_frames * CHANNELS;
+            let input: Vec<f32> = (0..frame_samples)
+                .map(|i| ((i as f32) * 0.03).sin() * 0.4)
+                .collect();
+            let enc_len = enc.encode_float(&input, &mut packet).expect("encode opus frame");
+            assert!(enc_len > 0 && enc_len <= 1400, "{name} packet size out of MTU: {enc_len}");
+
+            let pkt = Packet::try_from(&packet[..enc_len]).expect("valid opus packet");
+            let out = MutSignals::try_from(&mut decoded[..frame_samples]).expect("valid output slice");
+            let frames = decoder.decode_float(Some(pkt), out, false).expect("decode opus frame");
+            assert_eq!(frames, p.frame_frames, "{name} decoded frame count mismatch");
+        }
+    }
 }

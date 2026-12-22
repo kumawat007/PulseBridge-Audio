@@ -63,7 +63,7 @@ impl MdnsAdvertiser {
 
         let mut props = HashMap::new();
         props.insert("pin".to_string(), pin.to_string());
-        props.insert("ver".to_string(), "1".to_string());
+        props.insert("ver".to_string(), "2".to_string());
 
         if let Ok(service) = ServiceInfo::new(
             "_pulsebridge._udp.local.",

@@ -125,7 +125,20 @@ fn start_bridge(
     }
 
     let mut handles = Vec::new();
-    let explicit_ip = phone_ip.filter(|s| !s.trim().is_empty());
+    let explicit_ip = match phone_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if raw.parse::<std::net::IpAddr>().is_err() {
+                state.running.store(false, Ordering::SeqCst);
+                return Err(format!("Invalid Phone IP address: '{raw}' (leave blank to auto-detect)"));
+            }
+            Some(raw.to_string())
+        }
+        None => None,
+    };
 
     if parsed_mode == BridgeMode::PhoneAsMic || parsed_mode == BridgeMode::Both {
         // Never route incoming Phone Mic back into the exact VB-Cable loop being captured for PC->Phone

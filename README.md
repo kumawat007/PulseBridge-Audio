@@ -26,18 +26,18 @@
 
 ## Setup in 3 Easy Steps
 
-1. **Windows PC:** Install & open **`PulseBridge-Windows-Setup.exe`** *(make sure your home Wi-Fi is set to **Private** in Windows Settings → Network → Wi-Fi — the firewall rule blocks Public Wi-Fi by default)*. Keep **Quality** = `HD+ Opus Studio (510 kbps)` *(or `Lossless PCM16` on strong 5GHz Wi-Fi / USB tethering)*. Keep **`Silence PC Monitor Speakers`** checked *(uses free [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) to mute monitor/laptop speakers while streaming, auto-restores on Stop)*. Click **`Start Audio`**.
+1. **Windows PC:** Install & open **`PulseBridge-Windows-Setup.exe`** *(works on Home Wi-Fi automatically — scoped firewall allows only PulseBridge's LAN-locked UDP `59150/5353` on Public profile and full access on Private)*. Keep **Quality** = `HD+ Opus Studio (510 kbps)` *(or `Lossless PCM16` on strong 5GHz Wi-Fi / USB tethering)*. Keep **`Silence PC Monitor Speakers`** checked *(uses free [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) to mute monitor/laptop speakers while streaming, auto-restores on Stop)*. Click **`Start Audio`**.
 2. **Android Phone:** Install **`PulseBridge-Android.apk`** and connect your **Bluetooth TWS** (or wired/USB headphones). Tap **`Fix Background Run`** → **Allow** so audio keeps playing with the screen off.
 3. **Connect:** Tap your PC's Wi-Fi IP (auto-discovered) → **`Connect & Start`**. No Shizuku, no Developer Options, no USB cable needed!
 
 ---
 
-## Why v2.0.1 Is Built for Personal Wi-Fi
+## Why v2.0.2 Is Built for Personal Wi-Fi
 
 - **True Native Google Oboe 1.9.3 (`AAudio`, `Float32`)** — Feeds 32-bit float audio straight into Android's mixer with **zero extra quantization**, `SpatializationBehavior::Never` (clean un-smeared stereo), and dynamic **`LatencyTuner`**.
 - **Lossless PCM16 (`0ms` Codec Delay) + HD+ Opus Studio (`510 kbps` Music)** — Full 20 kHz stereo bandwidth, complexity 10, **32-slot UDP packet reorder buffer**, and **real Opus In-Band FEC (`decode_fec = 1`)** to eliminate Wi-Fi clicks and pops.
-- **DSCP EF (`0xB8`) Wi-Fi Priority** — Tags PC audio packets for low-delay router scheduling ahead of downloads.
-- **Private Wi-Fi Session Lock** — Windows Firewall restricted to `Private` / `Domain` networks, incoming PC/phone UDP streams locked to private LAN / Tailscale IPs and your connected device, `allowBackup="false"`, and strict Tauri WebView CSP.
+- **Best-Effort DSCP EF (`0xB8`) Wi-Fi Priority** — Requests low-delay router scheduling on outgoing UDP packets *(honored by Android/routers; Windows requires `DisableUserTOSSetting=0` if you want OS-level DSCP marking)*.
+- **Strict CSP & Private Wi-Fi Session Lock** — Zero inline JS/CSS in Windows UI (strict `script-src 'self'; style-src 'self'`), scoped firewall (`Private/Domain` + UDP `59150,5353` only on `Public`), incoming PC/phone UDP locked to private LAN / Tailscale IPs and your paired device, and Android `allowBackup="false"`.
 - **TWS Earbud Polish** — Always stays in **HD Stereo A2DP / LE Audio** (zero mic permission), auto-recovers after earbud disconnect/reconnect, supports earbud touch Pause/Play without dropping the stream, and soft-limits volume up to `200%`.
 
 ---

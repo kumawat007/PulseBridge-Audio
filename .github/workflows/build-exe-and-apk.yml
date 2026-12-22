@@ -164,15 +164,14 @@ jobs:
             - **`SETUP-GUIDE.txt`** — Quick setup guide
             - **`SHA256SUMS.txt`** — Verify file integrity (SHA-256)
 
-            ### What's New in v2.0.1 (Personal Wi-Fi Hardening & Polish)
-            - **Private Wi-Fi Session Lock:** Windows `FLAG_CONTROL` and auto-detect lock strictly to the first RFC 1918 / Tailscale phone IP (or your explicitly typed IP) — blocks public IPs and prevents other Wi-Fi devices from hijacking volume/mute
-            - **Android Sender IP Lock:** Locks incoming audio on UDP `59151` to your selected PC IP (or first private LAN sender) to reject rogue audio injection
-            - **Tighter Defaults:** Windows Firewall rule scoped to `profile=private,domain` (blocks unsolicited Public Wi-Fi exposure), Android `allowBackup="false"`, strict Tauri WebView CSP, and optional GitHub Secrets Release Keystore signing support
-            - **Clean UI:** Removed leftover `"Mic received"` and hardcoded speaker label text from Windows v2 UI
-            - *(Includes everything from v2.0.0: Google Oboe 1.9.3 `Float32`, `LatencyTuner`, `SpatializationBehavior::Never`, Lossless PCM16, Opus Studio `510 kbps` + In-Band FEC, 32-slot UDP reorder buffer, DSCP EF QoS, zero Shizuku / Developer Mode / mic permission.)*
+            ### What's New in v2.0.2 (Critical Windows EXE Fix)
+            - **Fixed dead buttons & sliders in Windows v2.0.1 EXE:** Tauri v2 auto-injects CSP nonces/hashes when `csp` is set, which caused WebView2 to ignore `'unsafe-inline'` and block inline `onclick` / `oninput` / `style="..."`. Moved all Windows UI styles & scripts into external `styles.css` and `app.js` with `addEventListener` and strict `script-src 'self'; style-src 'self'` (zero CSP errors!)
+            - **Fixed Home Wi-Fi Firewall blocking:** Scoped Public profile rule to **only** PulseBridge's LAN-locked UDP `59150,5353` (plus full access on Private/Domain), so Home Wi-Fi works out of the box even when Windows defaults Wi-Fi to `Public`
+            - **Input validation & Opus verification:** Invalid typed Phone IP now shows a clear error instead of silently stalling; added live Opus encode/decode round-trip unit tests for all 4 quality profiles (`studio`, `low_latency`, `stable`, `lossless`)
+            - *(Includes everything from v2.0.0/v2.0.1: Google Oboe 1.9.3 `Float32`, `LatencyTuner`, `SpatializationBehavior::Never`, Lossless PCM16, Opus Studio `510 kbps` + In-Band FEC, 32-slot UDP reorder buffer, RFC 1918/Tailscale session IP lock, Android `allowBackup="false"`, zero Shizuku / Developer Mode / mic permission.)*
 
             ### Setup Tip
-            Use on your **Home / Private Wi-Fi** (set Windows Wi-Fi network profile to **Private** in Settings → Network → Wi-Fi).
+            Works out of the box on Home Wi-Fi — setting Windows Wi-Fi to **Private** is still recommended.
 
             ### Honest Bluetooth Latency Note
             PulseBridge Wi-Fi adds only ~15–25 ms. Real-world wireless delay depends on earbud codec (`LC3 ~40ms`, `aptX ~100ms`, `AAC ~150ms`, `SBC ~200ms`).
