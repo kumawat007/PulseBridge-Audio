@@ -284,7 +284,7 @@ class AudioRelayService : Service() {
     private fun updateMediaSessionSubtitle(subtitle: String) {
         val session = mediaSession ?: return
         val metadata = MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, "PulseBridge v2 HD+")
+            .putString(MediaMetadata.METADATA_KEY_TITLE, "PulseBridge")
             .putString(MediaMetadata.METADATA_KEY_ARTIST, subtitle)
             .build()
         session.setMetadata(metadata)
@@ -335,8 +335,8 @@ class AudioRelayService : Service() {
         ).build()
 
         val builder = Notification.Builder(this, channelId)
-            .setContentTitle("PulseBridge v2 HD+")
-            .setContentText("PC Audio → Bluetooth TWS")
+            .setContentTitle("PulseBridge")
+            .setContentText("Playing PC sound in your earbuds")
             .setSmallIcon(android.R.drawable.stat_sys_headset)
             .setContentIntent(openPending)
             .addAction(stopAction)

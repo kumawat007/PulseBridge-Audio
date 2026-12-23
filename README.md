@@ -33,7 +33,9 @@ No ADB. No Developer Mode. No Shizuku. No Mic permission. No web app.
 
 ---
 
-## Simple & Smooth in v3.0.0
+## Simple & Smooth in v3.0.1
+
+- **Zero-Pause-Crackle Engine (`v3.0.1`):** Keeps Windows WASAPI audio awake silently during pauses/quiet scenes so resuming videos never stutters or swells jitter.
 
 - **Clean, Beginner-Friendly UI:** One big button, one volume slider, and plain status text — all advanced settings tucked neatly inside **More Options**.
 - **Fixed `306 ms` Delay & Crackle Bug:** Android now caps large OEM Bluetooth buffers (fixing MediaTek/Infinix `burst×4` delay bloat) and primes safely above each callback size (`Underrun: 0`!).

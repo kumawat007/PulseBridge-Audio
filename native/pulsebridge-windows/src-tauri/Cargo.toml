@@ -1,6 +1,6 @@
 [package]
 name = "pulsebridge-desktop"
-version = "3.0.0"
+version = "3.0.1"
 description = "PulseBridge v3.0.0 — Simple PC Sound to Phone Earbuds"
 edition = "2021"
 

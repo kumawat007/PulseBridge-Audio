@@ -535,18 +535,18 @@ private:
 
         const int32_t burst = candidate->getFramesPerBurst();
         if (burst > 0) {
-            // CRITICAL FIX for 306ms delay on MediaTek/Infinix Bluetooth A2DP!
-            // Small bursts (4-20ms) get doubled up to a 30-50ms floor; large OEM bursts (>40ms)
-            // stay at 1-2 bursts capped strictly so burst*4 never bloats hardware delay to 300ms+.
+            // Balanced double-buffering for Bluetooth A2DP:
+            // Small bursts (<=40ms) double cleanly up to 30-80ms; huge MediaTek/Infinix bursts (>40ms)
+            // cap strictly at 100ms (4800 frames) instead of multiplying burst*4 -> 306ms!
             int32_t desired = burst * minBurstMult;
             if (minBurstMult >= 4) {
                 if (burst > 1920) {
-                    desired = burst; // Large OEM burst (e.g. 76ms on Infinix) -> keep 1x burst!
+                    desired = std::max(burst, std::min<int32_t>(burst * 2, 4800));
                 } else {
-                    desired = std::clamp<int32_t>(burst * 2, 1440, 2400); // 30-50ms safe floor
+                    desired = std::clamp<int32_t>(burst * 2, 1440, 2880);
                 }
             } else {
-                desired = std::min<int32_t>(desired, 1920); // cap low-latency at 40ms
+                desired = std::min<int32_t>(desired, 1920);
             }
             const int32_t cap = candidate->getBufferCapacityInFrames();
             candidate->setBufferSizeInFrames(cap > 0 ? std::min(desired, cap) : desired);

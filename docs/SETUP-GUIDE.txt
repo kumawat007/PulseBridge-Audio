@@ -1,4 +1,4 @@
-PulseBridge v3.0.0 — Simple PC Sound in Your Bluetooth Earbuds
+PulseBridge v3.0.1 — Simple PC Sound in Your Bluetooth Earbuds
 ================================================================
 
 No ADB. No Developer Mode. No Shizuku. No Mic permission.

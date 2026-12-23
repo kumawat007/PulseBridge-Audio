@@ -164,8 +164,9 @@ jobs:
             - **`SETUP-GUIDE.txt`** — Simple 3-step guide
             - **`SHA256SUMS.txt`** — Verify file integrity (SHA-256)
 
-            ### What's New in v3.0.0
-            - **Fixed `306 ms` delay & crackle on Android (`Infinix` / `MediaTek` / BT TWS):** Capped large OEM Bluetooth hardware buffers instead of multiplying them by 4×, and matched audio priming strictly above each callback size so `Underrun` drops to `0`!
+            ### What's New in v3.0.1 (Simple UI + Zero-Underrun Silence Keepalive)
+            - **Added Windows WASAPI Silent Render Keepalive:** Stops Windows from putting your audio device to sleep during YouTube/video pauses or quiet scenes, eliminating pause/resume `Underrun` crackles and false jitter bloat!
+            - **Fixed `306 ms` delay & crackle on Android (`Infinix` / `MediaTek` / BT TWS):** Caps large OEM Bluetooth hardware buffers safely at `<= 100 ms` with double-buffering instead of `burst×4` (`306 ms`), and matches audio priming strictly above each callback size
             - **Clean, Simple UI for Everyone:** One big Start button, clean volume sliders, plain status text, and all advanced tweaks tucked neatly inside **More Options**
             - **Smoother Wi-Fi Default:** Defaults to **Smooth Earbuds (`20 ms` / `50 pkt/s`)**, cutting 2.4 GHz interference with Bluetooth in half
             - Includes `MMCSS "Pro Audio"`, `1 MB` UDP buffers, selective `ARQ` packet resend, `Auto` jitter, cosine fade anti-pop, pure CELT music Opus, Lossless PCM16 option, and strict Tauri CSP (0 errors)

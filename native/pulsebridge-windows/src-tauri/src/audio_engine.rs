@@ -888,6 +888,24 @@ pub fn spawn_pc_speaker_sender(
             return;
         }
 
+        // Keep Windows WASAPI shared-mode render clock continuously alive during pauses/silence
+        // so loopback capture doesn't sleep and cause Android ring underruns on pause/resume.
+        let _keepalive_stream: Option<cpal::Stream> = match sample_format {
+            cpal::SampleFormat::F32 => playback
+                .build_output_stream(&cfg, |out: &mut [f32], _| out.fill(0.0), |_| {}, None)
+                .ok()
+                .and_then(|s| s.play().ok().map(|_| s)),
+            cpal::SampleFormat::I16 => playback
+                .build_output_stream(&cfg, |out: &mut [i16], _| out.fill(0), |_| {}, None)
+                .ok()
+                .and_then(|s| s.play().ok().map(|_| s)),
+            cpal::SampleFormat::U16 => playback
+                .build_output_stream(&cfg, |out: &mut [u16], _| out.fill(32768), |_| {}, None)
+                .ok()
+                .and_then(|s| s.play().ok().map(|_| s)),
+            _ => None,
+        };
+
         let mut encoder_opt = if quality.is_lossless_pcm {
             None
         } else {
@@ -995,6 +1013,7 @@ pub fn spawn_pc_speaker_sender(
                 thread::sleep(Duration::from_millis(1));
             }
         }
+        drop(_keepalive_stream);
         drop(stream);
     });
 
